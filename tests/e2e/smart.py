@@ -176,8 +176,12 @@ def check(label, cond, extra=None):
         print("ok   " + label)
 
 
+def raw_calls():
+    return json.load(urllib.request.urlopen(f"http://127.0.0.1:{GW}/calls"))
+
+
 def calls():
-    return [c["model"] for c in json.load(urllib.request.urlopen(f"http://127.0.0.1:{GW}/calls"))]
+    return [c["model"] for c in raw_calls()]
 
 
 def chat(model, text="hi", stream=False, msgs=None, images=0):
@@ -352,6 +356,37 @@ try:
     r_srv = chat("auto", "private key after unpause -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC")
     m_srv = urllib.request.urlopen(f"http://127.0.0.1:{METRICS}/metrics").read().decode()
     check("security metric counted (served)", r_srv["status"] == 200 and 'tgr_security_reroute_total{rule="private_key",outcome="served"}' in m_srv, lambda: [l for l in m_srv.splitlines() if "security" in l])
+
+    # --- on_unavailable = "redact": anonymise creds and fall back to cloud when local paused ---
+    STATE["paused"] = {"gpu-node": 1}
+    open("/tmp/tgr-smart-e2e.toml", "w").write(CFG.replace('target = "local-sec"', 'target = "local-sec"\non_unavailable = "redact"'))
+    restart()
+    calls()
+    pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretline123456\n-----END RSA PRIVATE KEY-----"
+    btok = "mF_9.B5f-4.1JqM2x9kL0pQz"
+    r_red = chat("auto", f"k:\n{pem}\nAuthorization: Bearer {btok}\ndb: postgres://u:S3cur3P4ss99@db:5432/x", images=1)
+    rc_red = raw_calls()
+    sent_json = json.dumps(rc_red[-1].get("messages", [])) if rc_red else ""
+    m_red = urllib.request.urlopen(f"http://127.0.0.1:{METRICS}/metrics").read().decode()
+    log_red = open("/tmp/tgr-smart-e2e.log").read()
+    check(
+        "security redact fallback: local paused -> anonymises secrets & serves on cloud (preserving images)",
+        r_red["status"] == 200
+        and rc_red[-1]["model"] == "answer-claude"
+        and rc_red[-1]["images"] == 1
+        and "<REDACTED:private_key#1>" in sent_json
+        and "<REDACTED:bearer_token#1>" in sent_json
+        and "postgres://u:<REDACTED:url_credentials#1>@db:5432/x" in sent_json
+        and "MIIEowIBAAKCAQEAsecretline123456" not in sent_json
+        and btok not in sent_json
+        and "S3cur3P4ss99" not in sent_json
+        and "private_key" in r_red["hdr"].get("x-tgr-security-redacted", "")
+        and 'tgr_security_reroute_total{rule="bearer_token",outcome="redacted"}' in m_red
+        and "MIIEowIBAAKCAQEAsecretline123456" not in log_red
+        and btok not in log_red
+        and "[security-redacted]" in log_red,
+        lambda: (r_red["status"], r_red["hdr"], rc_red, sent_json[:250]),
+    )
 finally:
     if tgr:
         tgr.terminate()

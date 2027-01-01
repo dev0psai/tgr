@@ -85,12 +85,15 @@ host_guard_secs = 15
 # Security routing (disabled by default; opt in to keep credentials local-only)
 # ------------------------------------------------------------------------------
 # When enabled, scans non-system messages (user, assistant, tool outputs, tool-call arguments)
-# for high-confidence credentials (PEM private keys, AWS/GitHub/API tokens, JWTs, URL creds,
-# secret assignments) and routes matches exclusively to `target` with NO cloud fallbacks
-# (fail-closed: returns 503 if `target` is unavailable). Secret values are never logged.
+# for high-confidence credentials (PEM private keys, AWS/GitHub/API/Bearer tokens, JWTs,
+# URL creds, secret assignments) and routes matches exclusively to `target` with NO cloud
+# fallbacks. By default (`on_unavailable = "block"`), returns 503 if `target` is unavailable;
+# set `on_unavailable = "redact"` to anonymise matched secrets (`<REDACTED:rule#1>`) and fall
+# back to cloud routing when `target` is unavailable. Secret values are never logged.
 # [security]
 # enabled = true
 # target = "local"
+# on_unavailable = "block"   # "block" (503) | "redact" (anonymise & fall back to cloud)
 # builtin_rules = true
 # extra_patterns = ["internal_id:CONFIDENTIAL-[0-9]{4}"]
 # ignore_patterns = ["AKIAIOSFODNN7EXAMPLE"]

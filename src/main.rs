@@ -458,6 +458,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
     }
     if parts.method == Method::POST && path.ends_with("/chat/completions") {
         if let Ok(mut v) = serde_json::from_slice::<Value>(&body) {
+            let mut security_redacted: Option<String> = None;
             if native && app.cfg.security.enabled {
                 let rules = security::scan_request(&app.cfg.security, &app.security_rules, &v);
                 if !rules.is_empty() {
@@ -471,15 +472,22 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                     log(&format!(
                         "[security-reroute] model={orig_model} -> {target} rules=[{joined}] client={client}"
                     ));
-                    if let Some(o) = v.as_object_mut() {
+                    let redact_fallback =
+                        app.cfg.security.on_unavailable == config::SecurityFallback::Redact;
+                    let mut local_v = if redact_fallback {
+                        v.clone()
+                    } else {
+                        std::mem::take(&mut v)
+                    };
+                    if let Some(o) = local_v.as_object_mut() {
                         o.insert("model".into(), Value::String(target.clone()));
                     }
                     // If the request carries images and the local security target is text-only,
                     // replace images with a placeholder so the session still succeeds locally
                     // instead of failing or leaking to cloud.
-                    if has_images(&v) && !smart::sees_images(&app.cfg, &target) {
+                    if has_images(&local_v) && !smart::sees_images(&app.cfg, &target) {
                         let (_, dropped, _) = rewrite::trim_images(
-                            &mut v,
+                            &mut local_v,
                             0,
                             0,
                             "[image omitted: security-routed to text-only local model]",
@@ -490,13 +498,13 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                             ));
                         }
                     }
-                    // Fail-closed: ONLY direct deployments of `security.target` (no cloud fallbacks).
-                    return match native::serve_group_direct(
+                    // Try ONLY direct deployments of `security.target` (no cloud fallbacks).
+                    match native::serve_group_direct(
                         &app,
                         &target,
                         &parts.headers,
                         &path_q,
-                        &v,
+                        &local_v,
                         &client,
                     )
                     .await
@@ -512,30 +520,68 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                             if let Ok(hv) = HeaderValue::from_str(&joined) {
                                 resp.headers_mut().insert("x-tgr-security-reroute", hv);
                             }
-                            resp
+                            return resp;
                         }
                         Err(failed) => {
-                            for r in &rules {
-                                app.metrics.add(
-                                    "tgr_security_reroute_total",
-                                    &format!("rule=\"{}\",outcome=\"blocked\"", obs::esc(r)),
-                                    1,
+                            let mut fell_back = false;
+                            if redact_fallback {
+                                let red = security::redact_request(
+                                    &app.cfg.security,
+                                    &app.security_rules,
+                                    &mut v,
                                 );
+                                let leftover = security::scan_request(
+                                    &app.cfg.security,
+                                    &app.security_rules,
+                                    &v,
+                                );
+                                if !red.is_empty() && leftover.is_empty() {
+                                    let rjoined = red.join(",");
+                                    for r in &red {
+                                        app.metrics.add(
+                                            "tgr_security_reroute_total",
+                                            &format!(
+                                                "rule=\"{}\",outcome=\"redacted\"",
+                                                obs::esc(r)
+                                            ),
+                                            1,
+                                        );
+                                    }
+                                    log(&format!(
+                                        "[security-redacted] model={orig_model} -> cloud (local {target} unavailable) rules=[{rjoined}] client={client}"
+                                    ));
+                                    security_redacted = Some(rjoined);
+                                    fell_back = true;
+                                }
                             }
-                            obs::record_response(&app.metrics, &target, 503, &client);
-                            obs::record_duration(&app.metrics, &target, failed.started, &client);
-                            let mut resp = err_response(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                &format!(
-                                    "tgr: security policy blocked cloud routing (detected {joined}); local target {target} unavailable"
-                                ),
-                            );
-                            if let Ok(hv) = HeaderValue::from_str(&joined) {
-                                resp.headers_mut().insert("x-tgr-security-reroute", hv);
+                            if !fell_back {
+                                for r in &rules {
+                                    app.metrics.add(
+                                        "tgr_security_reroute_total",
+                                        &format!("rule=\"{}\",outcome=\"blocked\"", obs::esc(r)),
+                                        1,
+                                    );
+                                }
+                                obs::record_response(&app.metrics, &target, 503, &client);
+                                obs::record_duration(
+                                    &app.metrics,
+                                    &target,
+                                    failed.started,
+                                    &client,
+                                );
+                                let mut resp = err_response(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    &format!(
+                                        "tgr: security policy blocked cloud routing (detected {joined}); local target {target} unavailable"
+                                    ),
+                                );
+                                if let Ok(hv) = HeaderValue::from_str(&joined) {
+                                    resp.headers_mut().insert("x-tgr-security-reroute", hv);
+                                }
+                                return resp;
                             }
-                            resp
                         }
-                    };
+                    }
                 }
             }
             let mut summary_from: Option<String> = None;
@@ -558,17 +604,15 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            if let Some(idx) = app.cfg.ladder.iter().position(|l| l.alias == model) {
-                return walk(&app, idx, &parts.headers, &path_q, v, &client).await;
-            }
-            if let Some(si) = app.cfg.smart.iter().position(|s| s.alias == model) {
-                return serve_smart(&app, si, &parts.headers, &path_q, v, &client).await;
-            }
-            if native && app.cfg.resolve_group(&model).is_some() {
+            let mut resp = if let Some(idx) = app.cfg.ladder.iter().position(|l| l.alias == model) {
+                walk(&app, idx, &parts.headers, &path_q, v, &client).await
+            } else if let Some(si) = app.cfg.smart.iter().position(|s| s.alias == model) {
+                serve_smart(&app, si, &parts.headers, &path_q, v, &client).await
+            } else if native && app.cfg.resolve_group(&model).is_some() {
                 let served =
                     native::serve_group_inner(&app, &model, &parts.headers, &path_q, &v, &client)
                         .await;
-                return match (served, summary_from) {
+                match (served, summary_from) {
                     (Ok(resp), _) => resp,
                     // The summarization lane is an optimisation; when it is down the summary
                     // still has to happen, on the lane the request came from.
@@ -577,17 +621,24 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                             .await
                     }
                     (Err(failed), None) => native::group_failed(&app, &model, failed, &client),
-                };
-            }
-            if native && app.cfg.upstream.is_empty() {
-                return err_response(
+                }
+            } else if native && app.cfg.upstream.is_empty() {
+                err_response(
                     StatusCode::NOT_FOUND,
                     &format!(
                         "tgr: model {} not found",
                         v.get("model").and_then(Value::as_str).unwrap_or("")
                     ),
-                );
+                )
+            } else {
+                pass_through(&app, parts.method, &path_q, &parts.headers, body).await
+            };
+            if let Some(ref red) = security_redacted {
+                if let Ok(hv) = HeaderValue::from_str(red) {
+                    resp.headers_mut().insert("x-tgr-security-redacted", hv);
+                }
             }
+            return resp;
         }
     }
     if native && app.cfg.upstream.is_empty() {

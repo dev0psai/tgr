@@ -11,7 +11,7 @@
 use crate::config::Security;
 use regex::Regex;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 struct BuiltinRule {
@@ -69,10 +69,7 @@ fn accept_url_cred(caps: &regex::Captures<'_>) -> bool {
     true
 }
 
-fn accept_assignment(caps: &regex::Captures<'_>) -> bool {
-    let Some(val) = caps.get(1).map(|m| m.as_str()) else {
-        return false;
-    };
+fn accept_mixed_secret(val: &str) -> bool {
     if is_placeholder(val) {
         return false;
     }
@@ -100,6 +97,20 @@ fn accept_assignment(caps: &regex::Captures<'_>) -> bool {
     has_digit && (has_lower || has_upper)
 }
 
+fn accept_assignment(caps: &regex::Captures<'_>) -> bool {
+    let Some(val) = caps.get(1).map(|m| m.as_str()) else {
+        return false;
+    };
+    accept_mixed_secret(val)
+}
+
+fn accept_bearer(caps: &regex::Captures<'_>) -> bool {
+    let Some(val) = caps.get(1).map(|m| m.as_str()) else {
+        return false;
+    };
+    accept_mixed_secret(val)
+}
+
 fn builtin_rules() -> &'static [BuiltinRule] {
     static RULES: OnceLock<Vec<BuiltinRule>> = OnceLock::new();
     RULES.get_or_init(|| {
@@ -107,7 +118,7 @@ fn builtin_rules() -> &'static [BuiltinRule] {
             BuiltinRule {
                 name: "private_key",
                 re: Regex::new(
-                    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----\s*(?:[A-Za-z0-9+/=]{16,}|(?:Proc-Type|DEK-Info):)",
+                    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----(?:(?:\\r|\\n|\s)*(?:Proc-Type:|DEK-Info:)[^\r\n]*|(?:\\r|\\n|\s)*[A-Za-z0-9+/=]{16,})+(?:(?:\\r|\\n|\s)*[A-Za-z0-9+/=]{1,15}(?:\\r|\\n|\s)*-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----|(?:\\r|\\n|\s)*-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----)?",
                 )
                 .unwrap(),
                 accept: always,
@@ -153,6 +164,11 @@ fn builtin_rules() -> &'static [BuiltinRule] {
                 )
                 .unwrap(),
                 accept: accept_url_cred,
+            },
+            BuiltinRule {
+                name: "bearer_token",
+                re: Regex::new(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{20,})").unwrap(),
+                accept: accept_bearer,
             },
             BuiltinRule {
                 name: "secret_assignment",
@@ -248,6 +264,143 @@ pub fn scan_request(cfg: &Security, compiled: &Compiled, req: &Value) -> Vec<Str
     hits.into_iter().collect()
 }
 
+/// Anonymise every credential/secret match across non-system messages in `req` in-place
+/// (replacing secret spans with stable `<REDACTED:rule#N>` placeholders) so the request can
+/// safely fall back to cloud routing when the local target is unavailable. Returns the sorted,
+/// deduplicated list of rules that triggered a redaction.
+pub fn redact_request(cfg: &Security, compiled: &Compiled, req: &mut Value) -> Vec<String> {
+    let Some(msgs) = req.get_mut("messages").and_then(Value::as_array_mut) else {
+        return Vec::new();
+    };
+    let mut state = RedactState::default();
+    for m in msgs.iter_mut() {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "system" || role == "developer" {
+            continue;
+        }
+        match m.get_mut("content") {
+            Some(Value::String(s)) if !s.is_empty() => {
+                *s = redact_text(cfg, compiled, s, &mut state);
+            }
+            Some(Value::Array(parts)) => {
+                for p in parts.iter_mut() {
+                    let is_text = p
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_none_or(|t| t == "text");
+                    if is_text {
+                        if let Some(Value::String(s)) = p.get_mut("text") {
+                            if !s.is_empty() {
+                                *s = redact_text(cfg, compiled, s, &mut state);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(calls) = m.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            for c in calls.iter_mut() {
+                if let Some(Value::String(args)) = c.pointer_mut("/function/arguments") {
+                    if !args.is_empty() {
+                        *args = redact_text(cfg, compiled, args, &mut state);
+                    }
+                }
+            }
+        }
+    }
+    state.hits.into_iter().collect()
+}
+
+#[derive(Default)]
+struct RedactState {
+    hits: BTreeSet<String>,
+    counts: HashMap<String, usize>,
+    seen: HashMap<(String, String), String>,
+}
+
+impl RedactState {
+    fn placeholder(&mut self, rule: &str, secret: &str) -> String {
+        let key = (rule.to_string(), secret.to_string());
+        if let Some(p) = self.seen.get(&key) {
+            return p.clone();
+        }
+        let n = self.counts.entry(rule.to_string()).or_insert(0);
+        *n += 1;
+        let p = format!("<REDACTED:{rule}#{n}>");
+        self.seen.insert(key, p.clone());
+        p
+    }
+}
+
+fn redact_text(cfg: &Security, compiled: &Compiled, raw: &str, st: &mut RedactState) -> String {
+    let ignore_ranges: Vec<(usize, usize)> = compiled
+        .ignore
+        .iter()
+        .flat_map(|ig| ig.find_iter(raw).map(|m| (m.start(), m.end())))
+        .collect();
+    let overlaps_ignore =
+        |s: usize, e: usize| -> bool { ignore_ranges.iter().any(|&(is, ie)| s < ie && is < e) };
+
+    // Collect (start, end, rule_name) spans across all matching rules.
+    let mut spans: Vec<(usize, usize, String)> = Vec::new();
+    if cfg.builtin_rules {
+        for r in builtin_rules() {
+            for caps in r.re.captures_iter(raw) {
+                if !(r.accept)(&caps) {
+                    continue;
+                }
+                let Some(m) = caps
+                    .get(1)
+                    .filter(|m| !m.as_str().is_empty())
+                    .or_else(|| caps.get(0))
+                else {
+                    continue;
+                };
+                if !overlaps_ignore(m.start(), m.end()) {
+                    spans.push((m.start(), m.end(), r.name.to_string()));
+                }
+            }
+        }
+    }
+    for (name, re) in &compiled.extra {
+        for caps in re.captures_iter(raw) {
+            let Some(m) = caps
+                .get(1)
+                .filter(|m| !m.as_str().is_empty())
+                .or_else(|| caps.get(0))
+            else {
+                continue;
+            };
+            if !overlaps_ignore(m.start(), m.end()) {
+                spans.push((m.start(), m.end(), name.clone()));
+            }
+        }
+    }
+    if spans.is_empty() {
+        return raw.to_string();
+    }
+    // Sort by start ascending, then longest span first so wider rules (e.g. private_key) win.
+    spans.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut out = String::with_capacity(raw.len());
+    let mut cur = 0;
+    for (s, e, rule) in spans {
+        if s < cur {
+            // Overlapping inner span (e.g. jwt inside bearer_token) — still record rule name.
+            st.hits.insert(rule);
+            continue;
+        }
+        st.hits.insert(rule.clone());
+        out.push_str(&raw[cur..s]);
+        let ph = st.placeholder(&rule, &raw[s..e]);
+        out.push_str(&ph);
+        cur = e;
+    }
+    out.push_str(&raw[cur..]);
+    out
+}
+
 fn scan_text(cfg: &Security, compiled: &Compiled, raw: &str, hits: &mut BTreeSet<String>) {
     let owned: String;
     let text: &str = if compiled.ignore.is_empty() {
@@ -305,13 +458,13 @@ mod tests {
             {"role": "system", "content": concat!("Never print ", "sk-ant-api03-", "1234567890abcdef1234567890")},
             {"role": "user", "content": "Check commit 2eb3362a792ca329ffc18c8eab3984aea8d623a9 and explain api_key = os.environ/LITELLM_MASTER_KEY and api_key: os.environ/GEMINI_25_API_KEY"},
             {"role": "assistant", "content": "Sure, also see postgres://user:password@localhost:5432/app and api_key = \"YOUR_API_KEY_HERE_12345678\""},
-            {"role": "tool", "tool_call_id": "t1", "content": "-----BEGIN PRIVATE KEY-----\n1 key imported.\napi_key = /etc/tgr/secret_file_path_here\nmaster_key = ALL_CAPS_ENV_VAR_NAME_123\nAWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE"}
+            {"role": "tool", "tool_call_id": "t1", "content": "-----BEGIN PRIVATE KEY-----\n1 key imported.\napi_key = /etc/tgr/secret_file_path_here\nmaster_key = ALL_CAPS_ENV_VAR_NAME_123\nAWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\nAuthorization: Bearer YOUR_TOKEN_HERE_12345\nAuthorization: Bearer ALL_CAPS_ENV_NAME_HERE_1"}
         ]});
         assert!(scan(&c, &req).is_empty(), "got {:?}", scan(&c, &req));
     }
 
     #[test]
-    fn detects_private_keys_tokens_jwts_urls_and_tool_outputs() {
+    fn detects_private_keys_tokens_jwts_urls_bearer_and_tool_outputs() {
         let c = cfg();
         assert_eq!(
             scan(
@@ -351,6 +504,13 @@ mod tests {
         assert_eq!(
             scan(
                 &c,
+                &json!({"messages": [{"role": "user", "content": concat!("Authorization: Bearer ", "mF_9.B5f-4.1JqM2x9kL0pQz")}]})
+            ),
+            vec!["bearer_token"]
+        );
+        assert_eq!(
+            scan(
+                &c,
                 &json!({"messages": [{"role": "user", "content": concat!("eyJ", "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.", "eyJzdWIiOiIxMjM0NTY3ODkwIn0.", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")}]})
             ),
             vec!["jwt"]
@@ -362,6 +522,54 @@ mod tests {
             ]}
         ]});
         assert_eq!(scan(&c, &tc), vec!["secret_assignment"]);
+    }
+
+    #[test]
+    fn redact_request_anonymises_all_secret_spans_and_leaves_clean_prompt() {
+        let mut c = cfg();
+        c.ignore_patterns = vec![concat!("AKIA", "00000000IGNORED1").into()];
+        let pem = concat!(
+            "-----BEGIN RSA ",
+            "PRIVATE KEY-----\nMIIEowIBAAKCAQEAtestlineone1234\nABCD==\n-----END RSA ",
+            "PRIVATE KEY-----"
+        );
+        let tok = concat!("ghp_", "1234567890abcdefghijklmnopqrstuvwxyz");
+        let bearer = "mF_9.B5f-4.1JqM2x9kL0pQz";
+        let dbpass = "S3cur3P4ss99";
+        let assign = "k9X2mP7qR4vL8nT1wZ5c";
+        let ignored = concat!("AKIA", "00000000IGNORED1");
+        let sys_tok = concat!("sk-ant-api03-", "1234567890abcdef1234567890");
+        let mut req = json!({"messages": [
+            {"role": "system", "content": format!("sys {sys_tok}")},
+            {"role": "user", "content": format!("key:\n{pem}\ndb: postgres://admin:{dbpass}@db.internal:5432/app\nhdr: Bearer {bearer}\nok: {ignored}")},
+            {"role": "assistant", "content": [{"type": "text", "text": format!("reusing {tok} and {tok}")}],
+             "tool_calls": [{"id": "1", "type": "function", "function": {"name": "bash", "arguments": format!("{{\"cmd\":\"export db_password={assign}\"}}")}}]}
+        ]});
+        let comp = Compiled::from_config(&c);
+        let rules = redact_request(&c, &comp, &mut req);
+        assert!(rules.contains(&"private_key".to_string()));
+        assert!(rules.contains(&"url_credentials".to_string()));
+        assert!(rules.contains(&"bearer_token".to_string()));
+        assert!(rules.contains(&"github_token".to_string()));
+        assert!(rules.contains(&"secret_assignment".to_string()));
+        let s = req.to_string();
+        assert!(!s.contains("MIIEowIBAAKCAQEA"), "PEM leaked: {s}");
+        assert!(!s.contains(dbpass), "dbpass leaked: {s}");
+        assert!(!s.contains(bearer), "bearer leaked: {s}");
+        assert!(!s.contains(tok), "tok leaked: {s}");
+        assert!(!s.contains(assign), "assign leaked: {s}");
+        assert!(s.contains("postgres://admin:<REDACTED:url_credentials#1>@db.internal:5432/app"));
+        assert!(s.contains("Bearer <REDACTED:bearer_token#1>"));
+        assert!(s.contains("reusing <REDACTED:github_token#1> and <REDACTED:github_token#1>"));
+        assert!(s.contains("export db_password=<REDACTED:secret_assignment#1>"));
+        assert!(s.contains(ignored), "ignored fixture should stay");
+        assert!(s.contains(sys_tok), "system message stays untouched");
+        // Re-scan must now be completely clean
+        assert!(
+            scan(&c, &req).is_empty(),
+            "post-redact hits: {:?}",
+            scan(&c, &req)
+        );
     }
 
     #[test]

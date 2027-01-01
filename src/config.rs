@@ -286,10 +286,20 @@ impl Default for Rewrite {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SecurityFallback {
+    /// Fail closed with HTTP 503 if `target` is unavailable (default).
+    #[default]
+    Block,
+    /// Anonymise matched credentials/patterns in-place and fall back to cloud routing.
+    Redact,
+}
+
 /// Pre-routing credential/secret guard (`[security]`). When enabled, scans non-system messages
 /// (user prompts, assistant replies, tool outputs, tool-call arguments) for high-confidence
 /// credentials and routes matching requests exclusively to `target` with fallbacks disabled
-/// (fail-closed: returns 503 if `target` is unavailable — never leaks to a cloud provider).
+/// (or anonymises and falls back to cloud if `on_unavailable = "redact"`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Security {
@@ -297,6 +307,8 @@ pub struct Security {
     pub enabled: bool,
     /// Local-only model group to serve matching requests (direct deployments only; fallbacks ignored).
     pub target: String,
+    /// Behavior when `target` is unavailable, paused, or cannot fit the prompt.
+    pub on_unavailable: SecurityFallback,
     /// Enable the built-in credential detectors (private keys, cloud/API tokens, JWTs, URL creds).
     pub builtin_rules: bool,
     /// Additional regexes (`"regex"` or `"rule_name:regex"`).
@@ -310,6 +322,7 @@ impl Default for Security {
         Security {
             enabled: false,
             target: "local".into(),
+            on_unavailable: SecurityFallback::Block,
             builtin_rules: true,
             extra_patterns: Vec::new(),
             ignore_patterns: Vec::new(),
