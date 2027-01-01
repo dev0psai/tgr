@@ -323,7 +323,7 @@ try:
 
     # --- metrics + log ----------------------------------------------------------------------------
     m = urllib.request.urlopen(f"http://127.0.0.1:{METRICS}/metrics").read().decode()
-    check("tgr_smart_stick_total + tgr_smart_served_total", 'tgr_smart_stick_total{alias="auto",result="new"}' in m and 'tgr_smart_served_total{alias="auto",model=' in m, lambda: [l for l in m.splitlines() if "smart" in l])
+    check("tgr_smart_stick_total + tgr_smart_served_total + tgr_smart_tier_total", 'tgr_smart_stick_total{alias="auto",result="new"}' in m and 'tgr_smart_served_total{alias="auto",model=' in m and 'tgr_smart_tier_total{alias="auto",tier=' in m, lambda: [l for l in m.splitlines() if "smart" in l])
     log = open("/tmp/tgr-smart-e2e.log").read()
     check("plan logged", "[smart] alias=auto " in log and "est_tokens=" in log and "stick=stay" in log and "plan=[" in log, lambda: log[-300:])
 

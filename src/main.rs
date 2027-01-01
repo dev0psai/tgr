@@ -1110,6 +1110,11 @@ async fn serve_smart(
         &format!("alias=\"{}\",result=\"{stick}\"", sm.alias),
         1,
     );
+    app.metrics.add(
+        "tgr_smart_tier_total",
+        &format!("alias=\"{}\",tier=\"{}\"", sm.alias, tier.as_str()),
+        1,
+    );
     let ladder = config::Ladder {
         alias: sm.alias.clone(),
         rungs: plan
