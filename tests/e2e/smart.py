@@ -305,9 +305,13 @@ try:
     r_ext = chat("auto", "see SECRET-PROJ-9912")
     c_ext = calls()
     check("security: extra_patterns routes to local-sec", r_ext["status"] == 200 and r_ext["hdr"].get("x-tgr-security-reroute") == "secret_tag" and c_ext == ["answer-local"], lambda: (r_ext["status"], r_ext["hdr"], c_ext))
-    r_img = chat("auto", "check -----BEGIN PRIVATE KEY-----\nabc", images=1)
+    r_img = chat("auto", "check -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC", images=1)
     c_img = calls()
     check("security: image request strips images for text-only local-sec and succeeds (200)", r_img["status"] == 200 and r_img["hdr"].get("x-tgr-security-reroute") == "private_key" and c_img == ["answer-local"], lambda: (r_img["status"], r_img["hdr"], c_img))
+    # Bare PEM header line without base64 key body (e.g. "1 key imported.") must NOT trigger private_key
+    r_bare = chat("auto", "-----BEGIN PRIVATE KEY-----\n1 key imported.")
+    c_bare = calls()
+    check("security: bare PEM header without key body routes to cloud", r_bare["status"] == 200 and "x-tgr-security-reroute" not in r_bare["hdr"] and "answer-local" not in c_bare, lambda: (r_bare["status"], r_bare["hdr"], c_bare))
 
     # --- pause gate: llm_paused = 1 skips the local providers at once ----------------------------
     calls()
@@ -345,7 +349,7 @@ try:
     chat("hs", "memory job")
     c2 = calls()
     check("unpaused: local deployment back without a restart", c2[:1] == ["slow-hs"], lambda: c2)
-    r_srv = chat("auto", "private key after unpause -----BEGIN PRIVATE KEY-----\nabc")
+    r_srv = chat("auto", "private key after unpause -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC")
     m_srv = urllib.request.urlopen(f"http://127.0.0.1:{METRICS}/metrics").read().decode()
     check("security metric counted (served)", r_srv["status"] == 200 and 'tgr_security_reroute_total{rule="private_key",outcome="served"}' in m_srv, lambda: [l for l in m_srv.splitlines() if "security" in l])
 finally:

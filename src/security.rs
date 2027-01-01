@@ -107,7 +107,7 @@ fn builtin_rules() -> &'static [BuiltinRule] {
             BuiltinRule {
                 name: "private_key",
                 re: Regex::new(
-                    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----",
+                    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----\s*(?:[A-Za-z0-9+/=]{16,}|(?:Proc-Type|DEK-Info):)",
                 )
                 .unwrap(),
                 accept: always,
@@ -115,7 +115,7 @@ fn builtin_rules() -> &'static [BuiltinRule] {
             BuiltinRule {
                 name: "aws_key",
                 re: Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b").unwrap(),
-                accept: always,
+                accept: |caps| !is_placeholder(caps.get(0).map_or("", |m| m.as_str())),
             },
             BuiltinRule {
                 name: "github_token",
@@ -302,10 +302,10 @@ mod tests {
     fn clean_coding_prompts_do_not_trigger() {
         let c = cfg();
         let req = json!({"messages": [
-            {"role": "system", "content": "Never print sk-ant-api03-1234567890abcdef1234567890"},
+            {"role": "system", "content": concat!("Never print ", "sk-ant-api03-", "1234567890abcdef1234567890")},
             {"role": "user", "content": "Check commit 2eb3362a792ca329ffc18c8eab3984aea8d623a9 and explain api_key = os.environ/LITELLM_MASTER_KEY and api_key: os.environ/GEMINI_25_API_KEY"},
             {"role": "assistant", "content": "Sure, also see postgres://user:password@localhost:5432/app and api_key = \"YOUR_API_KEY_HERE_12345678\""},
-            {"role": "tool", "tool_call_id": "t1", "content": "api_key = /etc/tgr/secret_file_path_here\nmaster_key = ALL_CAPS_ENV_VAR_NAME_123"}
+            {"role": "tool", "tool_call_id": "t1", "content": "-----BEGIN PRIVATE KEY-----\n1 key imported.\napi_key = /etc/tgr/secret_file_path_here\nmaster_key = ALL_CAPS_ENV_VAR_NAME_123\nAWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE"}
         ]});
         assert!(scan(&c, &req).is_empty(), "got {:?}", scan(&c, &req));
     }
@@ -316,49 +316,49 @@ mod tests {
         assert_eq!(
             scan(
                 &c,
-                &json!({"messages": [{"role": "user", "content": "-----BEGIN OPENSSH PRIVATE KEY-----\nabc"}]})
+                &json!({"messages": [{"role": "user", "content": concat!("-----BEGIN OPENSSH ", "PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=")}]})
             ),
             vec!["private_key"]
         );
         assert_eq!(
             scan(
                 &c,
-                &json!({"messages": [{"role": "tool", "content": "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE"}]})
+                &json!({"messages": [{"role": "tool", "content": concat!("AWS_ACCESS_KEY_ID=", "AKIA", "9X7M2K4P8Q1R5T3V")}]})
             ),
             vec!["aws_key"]
         );
         assert_eq!(
             scan(
                 &c,
-                &json!({"messages": [{"role": "user", "content": "token ghp_1234567890abcdefghijklmnopqrstuvwxyz"}]})
+                &json!({"messages": [{"role": "user", "content": concat!("token ", "ghp_", "1234567890abcdefghijklmnopqrstuvwxyz")}]})
             ),
             vec!["github_token"]
         );
         assert_eq!(
             scan(
                 &c,
-                &json!({"messages": [{"role": "user", "content": "key sk-proj-AbCdEf0123456789GhIjKlMnOpQrStUv"}]})
+                &json!({"messages": [{"role": "user", "content": concat!("key ", "sk-proj-", "AbCdEf0123456789GhIjKlMnOpQrStUv")}]})
             ),
             vec!["api_key"]
         );
         assert_eq!(
             scan(
                 &c,
-                &json!({"messages": [{"role": "user", "content": "postgres://admin:S3cur3P4ss99@db.internal:5432/prod"}]})
+                &json!({"messages": [{"role": "user", "content": concat!("postgres://", "admin:S3cur3P4ss99", "@db.internal:5432/prod")}]})
             ),
             vec!["url_credentials"]
         );
         assert_eq!(
             scan(
                 &c,
-                &json!({"messages": [{"role": "user", "content": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"}]})
+                &json!({"messages": [{"role": "user", "content": concat!("eyJ", "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.", "eyJzdWIiOiIxMjM0NTY3ODkwIn0.", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")}]})
             ),
             vec!["jwt"]
         );
         // secret inside a tool_call's arguments (e.g. bash command)
         let tc = json!({"messages": [
             {"role": "assistant", "content": null, "tool_calls": [
-                {"id": "1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"export db_password=k9X2mP7qR4vL8nT1wZ5c\"}"}}
+                {"id": "1", "type": "function", "function": {"name": "bash", "arguments": concat!("{\"command\":\"export ", "db_password=", "k9X2mP7qR4vL8nT1wZ5c\"}")}}
             ]}
         ]});
         assert_eq!(scan(&c, &tc), vec!["secret_assignment"]);
@@ -368,9 +368,10 @@ mod tests {
     fn extra_and_ignore_patterns_work() {
         let mut c = cfg();
         c.extra_patterns = vec!["internal_tag:CONFIDENTIAL-PROJ-[0-9]{4}".into()];
-        c.ignore_patterns = vec!["AKIAIOSFODNN7EXAMPLE".into()];
+        let tok = concat!("AKIA", "9X7M2K4P8Q1R5T3V");
+        c.ignore_patterns = vec![tok.into()];
         let req = json!({"messages": [
-            {"role": "user", "content": "doc AKIAIOSFODNN7EXAMPLE and CONFIDENTIAL-PROJ-4201"}
+            {"role": "user", "content": format!("doc {tok} and CONFIDENTIAL-PROJ-4201")}
         ]});
         assert_eq!(scan(&c, &req), vec!["internal_tag"]);
     }
