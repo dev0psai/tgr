@@ -34,6 +34,12 @@ exporter_verdict = true
 [pause_providers]
 gpu-node = ["local-a", "local-b"]
 
+[security]
+enabled = true
+target = "local-sec"
+extra_patterns = ["secret_tag:SECRET-PROJ-[0-9]{{4}}"]
+ignore_patterns = ["AKIAIOSFODNN7IGNORED"]
+
 [[provider]]
 name = "provider-a"
 base_url = "http://127.0.0.1:{GW}/v1"
@@ -80,6 +86,13 @@ name = "mm-quota"
   model = "quota-mm"
 [[group]]
 name = "local"
+  [[group.deployment]]
+  provider = "local-a"
+  model = "answer-local"
+  vision = false
+[[group]]
+name = "local-sec"
+fallbacks = ["glm"]
   [[group.deployment]]
   provider = "local-a"
   model = "answer-local"
@@ -281,6 +294,18 @@ try:
     r = chat("auto", msgs=SUM)
     check("auto compaction reroutes to local", r["status"] == 200 and r["hdr"].get("x-tgr-rung") == "local" and calls() == ["answer-local"], lambda: (r["status"], r["hdr"].get("x-tgr-rung"), calls()))
 
+    # --- security routing: credentials go to local only (fail-closed, never to cloud) ---------
+    calls()
+    r_sec = chat("auto", "please check -----BEGIN OPENSSH PRIVATE KEY-----\nMIIEpAIBAAKCAQEAsecretstuff")
+    c_sec = calls()
+    check("security: private key reroutes auto -> local-sec (never touches cloud)", r_sec["status"] == 200 and r_sec["hdr"].get("x-tgr-security-reroute") == "private_key" and c_sec == ["answer-local"], lambda: (r_sec["status"], r_sec["hdr"], c_sec))
+    r_ig = chat("auto", "ignored fixture AKIAIOSFODNN7IGNORED")
+    c_ig = calls()
+    check("security: ignore_patterns allows fixture to stay on cloud", r_ig["status"] == 200 and not r_ig["hdr"].get("x-tgr-security-reroute") and "answer-local" not in c_ig, lambda: (r_ig["status"], r_ig["hdr"], c_ig))
+    r_ext = chat("auto", "see SECRET-PROJ-9912")
+    c_ext = calls()
+    check("security: extra_patterns routes to local-sec", r_ext["status"] == 200 and r_ext["hdr"].get("x-tgr-security-reroute") == "secret_tag" and c_ext == ["answer-local"], lambda: (r_ext["status"], r_ext["hdr"], c_ext))
+
     # --- pause gate: llm_paused = 1 skips the local providers at once ----------------------------
     calls()
     STATE["paused"] = {"gpu-node": 0}
@@ -301,13 +326,25 @@ try:
     r_fb = chat("auto", msgs=SUM)
     c_fb = calls()
     check("auto compaction when local is paused -> falls back to auto (paid model)", r_fb["status"] == 200 and r_fb["hdr"].get("x-tgr-summary-fallback") == "auto" and c_fb == ["answer-claude"], lambda: (r_fb["status"], r_fb["hdr"], c_fb))
+    # fail-closed: while local-a is paused, a secret-bearing request MUST return 503 and NEVER
+    # follow local-sec's fallback ["glm"]!
+    calls()
+    r_blk = chat("auto", "tool output: ghp_1234567890abcdefghijklmnopqrstuvwxyz")
+    c_blk = calls()
+    check("security fail-closed: local paused -> 503, NEVER leaks to cloud fallback", r_blk["status"] == 503 and r_blk["hdr"].get("x-tgr-security-reroute") == "github_token" and c_blk == [], lambda: (r_blk["status"], r_blk["hdr"], c_blk))
+    m_sec = urllib.request.urlopen(f"http://127.0.0.1:{METRICS}/metrics").read().decode()
+    check("security metric counted (blocked)", 'tgr_security_reroute_total{rule="github_token",outcome="blocked"}' in m_sec, lambda: [l for l in m_sec.splitlines() if "security" in l])
     log = open("/tmp/tgr-smart-e2e.log").read()
+    check("security log never prints secret values", "MIIEpAIBAAKCAQEAsecretstuff" not in log and "ghp_1234567890abcdefghijklmnopqrstuvwxyz" not in log and "[security-reroute] model=auto -> local-sec rules=[github_token]" in log, lambda: [l for l in log.splitlines() if "security" in l][-4:])
     check("pause logged", "pause-gate: paused providers=[local-a,local-b]" in log, lambda: [l for l in log.splitlines() if "pause" in l][-3:])
     STATE["paused"] = {"gpu-node": 0}
     time.sleep(11)  # the gate polls every 10 s while pause_providers is configured
     chat("hs", "memory job")
     c2 = calls()
     check("unpaused: local deployment back without a restart", c2[:1] == ["slow-hs"], lambda: c2)
+    r_srv = chat("auto", "private key after unpause -----BEGIN PRIVATE KEY-----\nabc")
+    m_srv = urllib.request.urlopen(f"http://127.0.0.1:{METRICS}/metrics").read().decode()
+    check("security metric counted (served)", r_srv["status"] == 200 and 'tgr_security_reroute_total{rule="private_key",outcome="served"}' in m_srv, lambda: [l for l in m_srv.splitlines() if "security" in l])
 finally:
     if tgr:
         tgr.terminate()

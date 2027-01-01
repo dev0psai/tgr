@@ -242,6 +242,7 @@ pub fn targets_for_group(
         images,
         prompt_chars,
         true,
+        true,
     );
     if !out.is_empty() {
         return out;
@@ -256,6 +257,32 @@ pub fn targets_for_group(
         req,
         images,
         prompt_chars,
+        false,
+        true,
+    )
+}
+
+/// Direct deployments of `start` ONLY — never follows `fallbacks`, never fails open on a
+/// paused or unreachable host. Used by `[security]` so sensitive requests can never leak to
+/// a cloud fallback.
+pub fn targets_for_group_direct(
+    app: &App,
+    start: &str,
+    incoming: &HeaderMap,
+    path_q: &str,
+    req: &Value,
+) -> Vec<Target> {
+    let images = crate::has_images(req);
+    let prompt_chars = prompt_chars(req);
+    targets_for_group_limited(
+        app,
+        start,
+        incoming,
+        path_q,
+        req,
+        images,
+        prompt_chars,
+        true,
         false,
     )
 }
@@ -358,6 +385,7 @@ pub fn targets_for_group_limited(
     images: bool,
     prompt_chars: usize,
     skip_spent: bool,
+    allow_fallbacks: bool,
 ) -> Vec<Target> {
     let mut out = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -450,8 +478,10 @@ pub fn targets_for_group_limited(
                 }
             }
         }
-        for fb in &g.fallbacks {
-            queue.push_back(fb.clone());
+        if allow_fallbacks {
+            for fb in &g.fallbacks {
+                queue.push_back(fb.clone());
+            }
         }
     }
     out
@@ -608,8 +638,32 @@ pub async fn serve_group_inner(
     req: &Value,
     client: &str,
 ) -> Result<Response, GroupFailed> {
-    let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let targets = targets_for_group(app, name, incoming, path_q, req);
+    serve_targets(app, name, targets, req, client).await
+}
+
+/// Fail-closed direct serve: ONLY tries the direct deployments of `name` (never follows
+/// `fallbacks`). Used by `[security]` so a credential-bearing request can never leak to cloud.
+pub async fn serve_group_direct(
+    app: &App,
+    name: &str,
+    incoming: &HeaderMap,
+    path_q: &str,
+    req: &Value,
+    client: &str,
+) -> Result<Response, GroupFailed> {
+    let targets = targets_for_group_direct(app, name, incoming, path_q, req);
+    serve_targets(app, name, targets, req, client).await
+}
+
+async fn serve_targets(
+    app: &App,
+    name: &str,
+    targets: Vec<Target>,
+    req: &Value,
+    client: &str,
+) -> Result<Response, GroupFailed> {
+    let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let t0 = std::time::Instant::now();
     if targets.is_empty() {
         return Err(GroupFailed {

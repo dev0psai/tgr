@@ -533,6 +533,15 @@ pub fn routing_fingerprint(cfg: &Config) -> String {
     if !cfg.pause_providers.is_empty() {
         s.push_str(&format!("pause {:?}\n", cfg.pause_providers));
     }
+    if cfg.security.enabled {
+        s.push_str(&format!(
+            "security target={} builtin={} extra={:?} ignore={:?}\n",
+            cfg.security.target,
+            cfg.security.builtin_rules,
+            cfg.security.extra_patterns,
+            cfg.security.ignore_patterns
+        ));
+    }
     let mut aliases: Vec<String> = cfg
         .group_alias
         .iter()

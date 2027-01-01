@@ -19,6 +19,7 @@ mod obs;
 mod redis;
 mod rewrite;
 mod search;
+mod security;
 mod smart;
 mod sse;
 
@@ -69,6 +70,7 @@ pub struct App {
     config_sha: String,
     /// park_key -> requests in flight to that target (only tracked for capped targets).
     inflight: Arc<Mutex<HashMap<String, u32>>>,
+    security_rules: security::Compiled,
     redis: Option<redis::Redis>,
     pub metrics: Arc<Metrics>,
 }
@@ -76,12 +78,32 @@ pub struct App {
 #[tokio::main]
 async fn main() {
     // `tgr score < requests.jsonl`: one chat request (OpenAI JSON) per line in, one line out
-    // with the smart-routing score and its parts. Offline calibration with the live code.
+    // with the size estimate. Offline calibration with the live code.
     if std::env::args().nth(1).as_deref() == Some("score") {
         use std::io::BufRead;
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             match serde_json::from_str::<Value>(&line) {
                 Ok(req) => println!("{}", smart::explain(&req)),
+                Err(e) => println!("{{\"error\":\"{e}\"}}"),
+            }
+        }
+        return;
+    }
+    // `tgr security-scan < requests.jsonl`: prints matched rule names only (never secret values)
+    // for offline false-positive calibration against real session histories.
+    if std::env::args().nth(1).as_deref() == Some("security-scan") {
+        use std::io::BufRead;
+        let scfg = config::Security {
+            enabled: true,
+            ..config::Security::default()
+        };
+        let compiled = security::Compiled::from_config(&scfg);
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            match serde_json::from_str::<Value>(&line) {
+                Ok(req) => {
+                    let rules = security::scan_request(&scfg, &compiled, &req);
+                    println!("{}", serde_json::json!({"rules": rules}));
+                }
                 Err(e) => println!("{{\"error\":\"{e}\"}}"),
             }
         }
@@ -157,6 +179,7 @@ async fn main() {
         cfg.provider.len(),
         cfg.group.len()
     ));
+    let security_rules = security::Compiled::from_config(&cfg.security);
     let app = Arc::new(App {
         cfg,
         http,
@@ -171,6 +194,7 @@ async fn main() {
         park_info: Mutex::new(HashMap::new()),
         config_sha,
         inflight: Arc::new(Mutex::new(HashMap::new())),
+        security_rules,
         redis,
         metrics: Arc::new(Metrics::new()),
     });
@@ -434,6 +458,70 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
     }
     if parts.method == Method::POST && path.ends_with("/chat/completions") {
         if let Ok(mut v) = serde_json::from_slice::<Value>(&body) {
+            if native && app.cfg.security.enabled {
+                let rules = security::scan_request(&app.cfg.security, &app.security_rules, &v);
+                if !rules.is_empty() {
+                    let orig_model = v
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let target = app.cfg.security.target.clone();
+                    let joined = rules.join(",");
+                    log(&format!(
+                        "[security-reroute] model={orig_model} -> {target} rules=[{joined}] client={client}"
+                    ));
+                    if let Some(o) = v.as_object_mut() {
+                        o.insert("model".into(), Value::String(target.clone()));
+                    }
+                    // Fail-closed: ONLY direct deployments of `security.target` (no cloud fallbacks).
+                    return match native::serve_group_direct(
+                        &app,
+                        &target,
+                        &parts.headers,
+                        &path_q,
+                        &v,
+                        &client,
+                    )
+                    .await
+                    {
+                        Ok(mut resp) => {
+                            for r in &rules {
+                                app.metrics.add(
+                                    "tgr_security_reroute_total",
+                                    &format!("rule=\"{}\",outcome=\"served\"", obs::esc(r)),
+                                    1,
+                                );
+                            }
+                            if let Ok(hv) = HeaderValue::from_str(&joined) {
+                                resp.headers_mut().insert("x-tgr-security-reroute", hv);
+                            }
+                            resp
+                        }
+                        Err(failed) => {
+                            for r in &rules {
+                                app.metrics.add(
+                                    "tgr_security_reroute_total",
+                                    &format!("rule=\"{}\",outcome=\"blocked\"", obs::esc(r)),
+                                    1,
+                                );
+                            }
+                            obs::record_response(&app.metrics, &target, 503, &client);
+                            obs::record_duration(&app.metrics, &target, failed.started, &client);
+                            let mut resp = err_response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                &format!(
+                                    "tgr: security policy blocked cloud routing (detected {joined}); local target {target} unavailable"
+                                ),
+                            );
+                            if let Ok(hv) = HeaderValue::from_str(&joined) {
+                                resp.headers_mut().insert("x-tgr-security-reroute", hv);
+                            }
+                            resp
+                        }
+                    };
+                }
+            }
             let mut summary_from: Option<String> = None;
             if native {
                 // image trim, summarization reroute, budget floor (LiteLLM did these)
@@ -1080,6 +1168,7 @@ mod pin_tests {
             park_info: Mutex::new(HashMap::new()),
             config_sha: String::new(),
             inflight: Arc::new(Mutex::new(HashMap::new())),
+            security_rules: security::Compiled::from_config(&config::Security::default()),
             redis: None,
             metrics: Arc::new(Metrics::new()),
         }

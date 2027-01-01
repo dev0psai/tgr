@@ -32,6 +32,9 @@ pub struct Config {
     /// Native-mode request rewrites (image trim, summary reroute, budget floor).
     #[serde(default)]
     pub rewrite: Rewrite,
+    /// Pre-routing credential/secret guard (disabled by default; fail-closed to a local target).
+    #[serde(default)]
+    pub security: Security,
     /// Base URL of the gateway behind tgr, without /v1 (e.g. http://127.0.0.1:4000).
     /// Client paths are appended as-is; the client's Authorization header is forwarded.
     pub upstream: String,
@@ -283,6 +286,37 @@ impl Default for Rewrite {
     }
 }
 
+/// Pre-routing credential/secret guard (`[security]`). When enabled, scans non-system messages
+/// (user prompts, assistant replies, tool outputs, tool-call arguments) for high-confidence
+/// credentials and routes matching requests exclusively to `target` with fallbacks disabled
+/// (fail-closed: returns 503 if `target` is unavailable — never leaks to a cloud provider).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Security {
+    /// Disabled by default; set `enabled = true` in `tgr.toml` to turn on.
+    pub enabled: bool,
+    /// Local-only model group to serve matching requests (direct deployments only; fallbacks ignored).
+    pub target: String,
+    /// Enable the built-in credential detectors (private keys, cloud/API tokens, JWTs, URL creds).
+    pub builtin_rules: bool,
+    /// Additional regexes (`"regex"` or `"rule_name:regex"`).
+    pub extra_patterns: Vec<String>,
+    /// Regexes masked out before scanning (e.g. known safe test fixtures).
+    pub ignore_patterns: Vec<String>,
+}
+
+impl Default for Security {
+    fn default() -> Self {
+        Security {
+            enabled: false,
+            target: "local".into(),
+            builtin_rules: true,
+            extra_patterns: Vec::new(),
+            ignore_patterns: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct GroupAlias {
     pub alias: String,
@@ -341,6 +375,7 @@ impl Default for Config {
             group: Vec::new(),
             group_alias: Vec::new(),
             rewrite: Rewrite::default(),
+            security: Security::default(),
             upstream: "http://127.0.0.1:4000".into(),
             hold_chars: 300,
             pin_minutes: 60,
@@ -434,6 +469,18 @@ impl Config {
                 if cfg.mode == "native" && cfg.resolve_group(m).is_none() {
                     return Err(format!("{path}: smart {}: no group {m}", sm.alias));
                 }
+            }
+        }
+        crate::security::validate(&cfg.security)?;
+        if cfg.security.enabled {
+            if cfg.security.target.is_empty() {
+                return Err(format!("{path}: security.enabled requires security.target"));
+            }
+            if cfg.mode == "native" && cfg.resolve_group(&cfg.security.target).is_none() {
+                return Err(format!(
+                    "{path}: security.target {:?} is not a configured group",
+                    cfg.security.target
+                ));
             }
         }
         Ok(cfg)
