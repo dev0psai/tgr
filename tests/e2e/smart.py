@@ -129,6 +129,22 @@ candidates = ["claude", "glm", "mm"]
   [smart.bonus]
   claude = 20
   glm = -5
+
+[[smart]]
+alias = "auto-tiered"
+local = "local"
+low_pct = 20
+windows = ["5h", "7d"]
+stick_upgrade = true
+candidates = ["claude", "glm", "mm"]
+  [smart.bonus]
+  claude = 10
+  [smart.light_bonus]
+  glm = 30
+  claude = -30
+  [smart.hard_bonus]
+  claude = 70
+  glm = -50
 """
 
 STATE = {"quota": {}, "paused": {}}
@@ -230,6 +246,26 @@ try:
     r = chat("auto-weighted", "weighted fresh conv")
     check("quality bonus prefers claude (65+20=85) over glm (80-5=75) and mm (70)", r["hdr"].get("x-tgr-rung") == "claude" and calls() == ["answer-claude"], lambda: (r["hdr"].get("x-tgr-rung"), calls()))
 
+    # --- tiered routing: light picks glm, hard turn upgrades session to claude -------------
+    STATE["quota"] = {"claude": {"5h": 40, "7d": 40}, "zai": {"5h": 85, "7d": 85}, "minimax": {"5h": 90, "7d": 90}}
+    restart()
+    conv_t = [{"role": "user", "content": "tiered conv hi"}]
+    r_tl = chat("auto-tiered", msgs=conv_t)
+    check("tiered light -> glm (85+30=115 > mm 90)", r_tl["hdr"].get("x-tgr-rung") == "glm" and r_tl["hdr"].get("x-tgr-smart-tier") == "light" and calls() == ["answer-glm"], lambda: (r_tl["hdr"], calls()))
+    # Escalate to Hard (xhigh reasoning) in the same session -> stick_upgrade moves from glm to claude
+    req_th = urllib.request.Request(
+        f"http://127.0.0.1:{TGR}/v1/chat/completions",
+        data=json.dumps({
+            "model": "auto-tiered",
+            "reasoning_effort": "xhigh",
+            "messages": conv_t + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "debug this deep race"}],
+        }).encode(),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer sk-smart"},
+    )
+    r_th = urllib.request.urlopen(req_th, timeout=60)
+    h_th = {k.lower(): v for k, v in r_th.headers.items()}
+    check("tiered hard -> stick_upgrade moves session to claude (40+70=110 > mm 90)", h_th.get("x-tgr-rung") == "claude" and h_th.get("x-tgr-smart-tier") == "hard" and h_th.get("x-tgr-smart-stick") == "move_upgrade" and calls() == ["answer-claude"], lambda: (h_th, calls()))
+
     # --- quota: a provider low on quota moves behind the healthy ones -----------------------
     STATE["quota"] = {"claude": {"5h": 0, "7d": 60}, "zai": {"5h": 90, "7d": 80}, "minimax": {"5h": 50, "7d": 50}}
     restart()  # quotas are read at start and every 10-30 s
@@ -289,7 +325,7 @@ try:
     m = urllib.request.urlopen(f"http://127.0.0.1:{METRICS}/metrics").read().decode()
     check("tgr_smart_stick_total + tgr_smart_served_total", 'tgr_smart_stick_total{alias="auto",result="new"}' in m and 'tgr_smart_served_total{alias="auto",model=' in m, lambda: [l for l in m.splitlines() if "smart" in l])
     log = open("/tmp/tgr-smart-e2e.log").read()
-    check("plan logged", "[smart] alias=auto est_tokens=" in log and "stick=stay" in log and "plan=[" in log, lambda: log[-300:])
+    check("plan logged", "[smart] alias=auto " in log and "est_tokens=" in log and "stick=stay" in log and "plan=[" in log, lambda: log[-300:])
 
     # --- compaction on auto: rerouted to local, falls back to auto when local is paused ------
     SUM = [{"role": "system", "content": "You are a context summarization assistant."},

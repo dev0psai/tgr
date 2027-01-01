@@ -1076,6 +1076,7 @@ async fn serve_smart(
     let sm = &app.cfg.smart[si];
     let est = smart::est_tokens(&req);
     let images = has_images(&req);
+    let tier = smart::classify(&req, est, images);
     let quotas = app.quotas.lock().unwrap().clone();
     let stick_alias = format!("{}#stick", sm.alias);
     let key = smart::conversation(&req);
@@ -1083,10 +1084,10 @@ async fn serve_smart(
         Some(k) => pin_get(app, &stick_alias, k).await,
         None => None,
     };
-    let mut plan = smart::plan(&app.cfg, sm, images, est, &quotas);
+    let mut plan = smart::plan_for_tier(&app.cfg, sm, images, est, tier, &quotas);
     let stick = match &prev {
         None => "new".to_string(),
-        Some(m) => match smart::stick(&app.cfg, sm, m, &plan, &quotas) {
+        Some(m) => match smart::stick_for_tier(&app.cfg, sm, m, &plan, tier, &quotas) {
             smart::Stick::Stay => {
                 if let Some(pos) = plan.iter().position(|x| x == m) {
                     let x = plan.remove(pos);
@@ -1098,8 +1099,9 @@ async fn serve_smart(
         },
     };
     log(&format!(
-        "[smart] alias={} est_tokens={est} images={images} stick={stick} from={} plan=[{}]",
+        "[smart] alias={} tier={} est_tokens={est} images={images} stick={stick} from={} plan=[{}]",
         sm.alias,
+        tier.as_str(),
         prev.as_deref().unwrap_or("-"),
         plan.join(",")
     ));
@@ -1147,6 +1149,8 @@ async fn serve_smart(
     if let Ok(v) = HeaderValue::from_str(&stick) {
         resp.headers_mut().insert("x-tgr-smart-stick", v);
     }
+    resp.headers_mut()
+        .insert("x-tgr-smart-tier", HeaderValue::from_static(tier.as_str()));
     resp
 }
 

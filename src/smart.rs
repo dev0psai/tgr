@@ -94,9 +94,111 @@ pub fn est_tokens(req: &Value) -> u64 {
     (chars as f64 / CHARS_PER_TOKEN) as u64 + images * 1024
 }
 
-/// One JSON line for `tgr score` (offline calibration): the size estimate.
+/// Request complexity tier used when `hard_bonus` / `light_bonus` are configured on `[[smart]]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier {
+    Light,
+    Normal,
+    Hard,
+}
+
+impl Tier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Tier::Light => "light",
+            Tier::Normal => "normal",
+            Tier::Hard => "hard",
+        }
+    }
+}
+
+/// Fast deterministic classifier: does this request need a flagship/best model (`Hard`),
+/// a fast/cheap model (`Light`), or a balanced default (`Normal`)?
+pub fn classify(req: &Value, est_tokens: u64, images: bool) -> Tier {
+    let effort = req
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .or_else(|| req.pointer("/reasoning/effort").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let has_tools = req
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+
+    let msgs = req.get("messages").and_then(Value::as_array);
+    let mut tool_turns = 0usize;
+    let mut last_user = String::new();
+    if let Some(msgs) = msgs {
+        for m in msgs {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+            if matches!(role, "tool" | "toolResult") || m.get("tool_calls").is_some() {
+                tool_turns += 1;
+            }
+            if role == "user" {
+                last_user = crate::sse::content_text(m.get("content"));
+            }
+        }
+    }
+    let newlines = last_user.bytes().filter(|&b| b == b'\n').count();
+    let low = last_user.to_ascii_lowercase();
+    let has_code_or_trace = last_user.chars().count() >= 250
+        || newlines >= 3
+        || [
+            "```",
+            "diff --git",
+            "traceback",
+            "panic",
+            "error:",
+            "exception",
+            "stack trace",
+            ".rs:",
+            ".py:",
+            ".ts:",
+            "src/",
+        ]
+        .iter()
+        .any(|k| low.contains(k));
+
+    if images
+        || matches!(effort.as_str(), "xhigh" | "max")
+        || (effort == "high" && (est_tokens >= 60_000 || tool_turns >= 3 || has_code_or_trace))
+        || (has_tools && (est_tokens >= 120_000 || tool_turns >= 6))
+    {
+        return Tier::Hard;
+    }
+    if !images
+        && est_tokens < 30_000
+        && tool_turns == 0
+        && !has_code_or_trace
+        && (matches!(effort.as_str(), "" | "off" | "none" | "minimal" | "low") || !has_tools)
+    {
+        return Tier::Light;
+    }
+    Tier::Normal
+}
+
+/// One JSON line for `tgr score` (offline calibration): the size estimate and tier.
 pub fn explain(req: &Value) -> String {
-    serde_json::json!({"est_tokens": est_tokens(req)}).to_string()
+    let est = est_tokens(req);
+    let images = req
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|msgs| {
+            msgs.iter().any(|m| {
+                m.get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|parts| {
+                        parts.iter().any(|x| {
+                            matches!(
+                                x.get("type").and_then(Value::as_str),
+                                Some("image_url" | "image" | "input_image")
+                            )
+                        })
+                    })
+            })
+        });
+    serde_json::json!({"est_tokens": est, "tier": classify(req, est, images).as_str()}).to_string()
 }
 
 /// Key of a conversation for stickiness: the FIRST system message and the first user message.
@@ -210,13 +312,25 @@ pub enum Stick {
 }
 
 /// Keep a conversation on its model (provider prompt cache, no re-prefill) unless it can no
-/// longer serve this request (context, images, removed from the config) or its quota is no
-/// longer healthy.
+/// longer serve this request (context, images, removed from the config), its quota is no
+/// longer healthy, or `stick_upgrade` promotes a light-pinned session on a `Hard` request.
+#[cfg(test)]
 pub fn stick(
     cfg: &Config,
     smart: &Smart,
     model: &str,
     plan: &[String],
+    quotas: &HashMap<String, Quota>,
+) -> Stick {
+    stick_for_tier(cfg, smart, model, plan, Tier::Normal, quotas)
+}
+
+pub fn stick_for_tier(
+    cfg: &Config,
+    smart: &Smart,
+    model: &str,
+    plan: &[String],
+    tier: Tier,
     quotas: &HashMap<String, Quota>,
 ) -> Stick {
     if !plan.iter().any(|m| m == model) {
@@ -225,18 +339,40 @@ pub fn stick(
     if bucket(cfg, smart, model, quotas) > 0 {
         return Stick::Move("quota");
     }
+    if smart.stick_upgrade && tier == Tier::Hard && !smart.hard_bonus.is_empty() {
+        let cur_b = smart.hard_bonus.get(model).copied().unwrap_or(0.0);
+        if cur_b < 0.0 {
+            if let Some(top) = plan.first() {
+                if top != model
+                    && smart.hard_bonus.get(top).copied().unwrap_or(0.0) > 0.0
+                    && bucket(cfg, smart, top, quotas) == 0
+                {
+                    return Stick::Move("upgrade");
+                }
+            }
+        }
+    }
     Stick::Stay
 }
 
-/// Effective score of a healthy candidate: remaining quota % plus any configured quality bonus.
-pub fn effective_health(
+fn bonus_for(smart: &Smart, m: &str, tier: Tier) -> f64 {
+    let map = match tier {
+        Tier::Hard if !smart.hard_bonus.is_empty() => &smart.hard_bonus,
+        Tier::Light if !smart.light_bonus.is_empty() => &smart.light_bonus,
+        _ => &smart.bonus,
+    };
+    map.get(m).copied().unwrap_or(0.0)
+}
+
+pub fn effective_health_for_tier(
     cfg: &Config,
     smart: &Smart,
     m: &str,
+    tier: Tier,
     quotas: &HashMap<String, Quota>,
 ) -> Option<f64> {
     let h = model_health(cfg, smart, m, quotas)?;
-    Some(h + smart.bonus.get(m).copied().unwrap_or(0.0))
+    Some(h + bonus_for(smart, m, tier))
 }
 
 /// The models to try, in order: candidates that fit the request, grouped by quota bucket
@@ -244,11 +380,23 @@ pub fn effective_health(
 /// puts the highest `remaining_quota% + bonus` first (ties and missing data keep configured
 /// order), spreading new conversations across subscriptions while favoring better models when
 /// quotas are close; `order = "preference"` keeps configured order while healthy. `local` is last.
+#[cfg(test)]
 pub fn plan(
     cfg: &Config,
     smart: &Smart,
     images: bool,
     est: u64,
+    quotas: &HashMap<String, Quota>,
+) -> Vec<String> {
+    plan_for_tier(cfg, smart, images, est, Tier::Normal, quotas)
+}
+
+pub fn plan_for_tier(
+    cfg: &Config,
+    smart: &Smart,
+    images: bool,
+    est: u64,
+    tier: Tier,
     quotas: &HashMap<String, Quota>,
 ) -> Vec<String> {
     let mut v: Vec<(usize, &String)> = smart
@@ -265,7 +413,7 @@ pub fn plan(
             } else {
                 let score = |m: &str| {
                     if ba == 0 {
-                        effective_health(cfg, smart, m, quotas)
+                        effective_health_for_tier(cfg, smart, m, tier, quotas)
                     } else {
                         model_health(cfg, smart, m, quotas)
                     }
@@ -583,6 +731,53 @@ mod tests {
         assert!(
             providers_of(&c, "qwen").is_empty(),
             "local providers have no exporter entry"
+        );
+    }
+
+    #[test]
+    fn tier_classification_and_hard_bonus_with_stick_upgrade() {
+        // Light: short, low/absent reasoning, no tools/images
+        let light = json!({"messages": [{"role": "user", "content": "hi"}]});
+        assert_eq!(classify(&light, 100, false), Tier::Light);
+        // Normal: high reasoning with short follow-up in a small session
+        let normal = json!({"reasoning_effort": "high", "tools": [{"type": "function"}], "messages": [{"role": "user", "content": "go"}]});
+        assert_eq!(classify(&normal, 5_000, false), Tier::Normal);
+        // Hard: xhigh, images, or high + code/trace or deep context
+        let xh =
+            json!({"reasoning_effort": "xhigh", "messages": [{"role": "user", "content": "fix"}]});
+        assert_eq!(classify(&xh, 5_000, false), Tier::Hard);
+        let code_high = json!({"reasoning_effort": "high", "tools": [{"type": "function"}], "messages": [{"role": "user", "content": "debug:\n```rust\nfn main() {}\n```"}]});
+        assert_eq!(classify(&code_high, 5_000, false), Tier::Hard);
+        assert_eq!(classify(&light, 5_000, true), Tier::Hard);
+
+        // With hard_bonus + light_bonus + stick_upgrade:
+        // claude is at 40%, mm at 95%, glm at 90%
+        let mut c = cfg();
+        c.smart[0].stick_upgrade = true;
+        c.smart[0].light_bonus.insert("glm".into(), 20.0);
+        c.smart[0].light_bonus.insert("claude".into(), -30.0);
+        c.smart[0].hard_bonus.insert("claude".into(), 70.0);
+        c.smart[0].hard_bonus.insert("glm".into(), -50.0);
+        let qs = quotas(&[
+            ("claude", &[("5h", 40.0), ("7d", 40.0)]),
+            ("zai", &[("5h", 90.0), ("7d", 90.0)]),
+            ("minimax", &[("5h", 95.0), ("7d", 95.0)]),
+        ]);
+        // Light prefers glm (90+20=110 > mm 95 > claude 10)
+        let light_plan = plan_for_tier(&c, &c.smart[0], false, 1_000, Tier::Light, &qs);
+        assert_eq!(light_plan[0], "glm");
+        // Hard prefers claude (40+70=110 > mm 95 > glm 40)
+        let hard_plan = plan_for_tier(&c, &c.smart[0], false, 1_000, Tier::Hard, &qs);
+        assert_eq!(hard_plan[0], "claude");
+        // Session pinned on light-tier glm upgrades to claude on a Hard turn
+        assert_eq!(
+            stick_for_tier(&c, &c.smart[0], "glm", &hard_plan, Tier::Hard, &qs),
+            Stick::Move("upgrade")
+        );
+        // Session already on flagship claude stays
+        assert_eq!(
+            stick_for_tier(&c, &c.smart[0], "claude", &hard_plan, Tier::Hard, &qs),
+            Stick::Stay
         );
     }
 }

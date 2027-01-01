@@ -137,6 +137,18 @@ pub struct Smart {
     /// healthy candidates in `order = "quota"` mode. Never overrides low/reserve/spent buckets.
     #[serde(default)]
     pub bonus: std::collections::BTreeMap<String, f64>,
+    /// Bonus map used instead of `bonus` when a request is classified as `Hard` (requires a
+    /// flagship/best model: xhigh/max thinking, images, deep tool session, or complex code ask).
+    #[serde(default)]
+    pub hard_bonus: std::collections::BTreeMap<String, f64>,
+    /// Bonus map used instead of `bonus` when a request is classified as `Light` (routine/low
+    /// thinking, <30k tokens, no images/tools).
+    #[serde(default)]
+    pub light_bonus: std::collections::BTreeMap<String, f64>,
+    /// If true, a sticky conversation pinned on a fast/light model (`hard_bonus < 0`) upgrades
+    /// to the top healthy model when a `Hard` request arrives.
+    #[serde(default)]
+    pub stick_upgrade: bool,
 }
 
 fn twenty() -> f64 {

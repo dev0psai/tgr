@@ -185,3 +185,11 @@ local = "local"          # last step only, when every cloud candidate fails
   [smart.bonus]
   flagship = 20
   gemini-flash = 0
+  # Optional per-tier overrides: send Hard requests to flagship and Light asks to fast/cheap models
+  # stick_upgrade = true
+  # [smart.hard_bonus]
+  # flagship = 60
+  # gemini-flash = -30
+  # [smart.light_bonus]
+  # flagship = -30
+  # gemini-flash = 20
