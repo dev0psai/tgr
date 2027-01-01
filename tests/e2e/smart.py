@@ -305,6 +305,9 @@ try:
     r_ext = chat("auto", "see SECRET-PROJ-9912")
     c_ext = calls()
     check("security: extra_patterns routes to local-sec", r_ext["status"] == 200 and r_ext["hdr"].get("x-tgr-security-reroute") == "secret_tag" and c_ext == ["answer-local"], lambda: (r_ext["status"], r_ext["hdr"], c_ext))
+    r_img = chat("auto", "check -----BEGIN PRIVATE KEY-----\nabc", images=1)
+    c_img = calls()
+    check("security: image request strips images for text-only local-sec and succeeds (200)", r_img["status"] == 200 and r_img["hdr"].get("x-tgr-security-reroute") == "private_key" and c_img == ["answer-local"], lambda: (r_img["status"], r_img["hdr"], c_img))
 
     # --- pause gate: llm_paused = 1 skips the local providers at once ----------------------------
     calls()

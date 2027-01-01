@@ -76,8 +76,14 @@ fn accept_assignment(caps: &regex::Captures<'_>) -> bool {
     if is_placeholder(val) {
         return false;
     }
-    // File paths, URLs, or ALL_CAPS env var names are not literal secrets.
-    if val.starts_with('/') || val.starts_with("./") || val.starts_with("http") {
+    // File paths, URLs, env-var references, or ALL_CAPS env var names are not literal secrets.
+    if val.starts_with('/')
+        || val.starts_with("./")
+        || val.starts_with("http")
+        || val.starts_with("os.environ/")
+        || val.starts_with("env:")
+        || val.starts_with("secret/")
+    {
         return false;
     }
     if val
@@ -297,7 +303,7 @@ mod tests {
         let c = cfg();
         let req = json!({"messages": [
             {"role": "system", "content": "Never print sk-ant-api03-1234567890abcdef1234567890"},
-            {"role": "user", "content": "Check commit 2eb3362a792ca329ffc18c8eab3984aea8d623a9 and explain api_key = os.environ/LITELLM_MASTER_KEY"},
+            {"role": "user", "content": "Check commit 2eb3362a792ca329ffc18c8eab3984aea8d623a9 and explain api_key = os.environ/LITELLM_MASTER_KEY and api_key: os.environ/GEMINI_25_API_KEY"},
             {"role": "assistant", "content": "Sure, also see postgres://user:password@localhost:5432/app and api_key = \"YOUR_API_KEY_HERE_12345678\""},
             {"role": "tool", "tool_call_id": "t1", "content": "api_key = /etc/tgr/secret_file_path_here\nmaster_key = ALL_CAPS_ENV_VAR_NAME_123"}
         ]});

@@ -474,6 +474,22 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                     if let Some(o) = v.as_object_mut() {
                         o.insert("model".into(), Value::String(target.clone()));
                     }
+                    // If the request carries images and the local security target is text-only,
+                    // replace images with a placeholder so the session still succeeds locally
+                    // instead of failing or leaking to cloud.
+                    if has_images(&v) && !smart::sees_images(&app.cfg, &target) {
+                        let (_, dropped, _) = rewrite::trim_images(
+                            &mut v,
+                            0,
+                            0,
+                            "[image omitted: security-routed to text-only local model]",
+                        );
+                        if dropped > 0 {
+                            log(&format!(
+                                "[security-reroute] stripped {dropped} image(s) for text-only target {target}"
+                            ));
+                        }
+                    }
                     // Fail-closed: ONLY direct deployments of `security.target` (no cloud fallbacks).
                     return match native::serve_group_direct(
                         &app,
