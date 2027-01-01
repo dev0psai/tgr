@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""End-to-end for smart routing (model `auto`) and the local-model pause gate.
+
+tgr runs in native mode against tests/e2e/fake_gateway.py (every provider) and a fake
+Prometheus that serves ai_quota_remaining_percent, ai_quota_status and llm_paused, which the
+test changes between cases."""
+import json, os, subprocess, sys, threading, time, urllib.error, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+GW, TGR, METRICS, PROM, REDIS = 18160, 18161, 18162, 18163, 18164
+
+# explicit quota_provider maps each provider to its Prometheus exporter label;
+# local-a / local-b have no quota_provider (local)
+CFG = f"""
+client_auth_env = "TGR_TEST_CLIENT_KEY"
+listen = "127.0.0.1:{TGR}"
+mode = "native"
+upstream = "http://127.0.0.1:{GW}"
+hold_chars = 120
+pin_minutes = 0
+pin_redis_url = "redis://127.0.0.1:{REDIS}/0"
+rung_timeout_secs = 3
+connect_retry_secs = 0
+park_min_secs = 1
+metrics_listen = "127.0.0.1:{METRICS}"
+judge = []
+host_guard = false
+prom_url = "http://127.0.0.1:{PROM}"
+exporter_verdict = true
+
+[pause_providers]
+gpu-node = ["local-a", "local-b"]
+
+[[provider]]
+name = "provider-a"
+base_url = "http://127.0.0.1:{GW}/v1"
+api_key = "k"
+quota_provider = "claude"
+[[provider]]
+name = "provider-b"
+base_url = "http://127.0.0.1:{GW}/v1"
+api_key = "k"
+quota_provider = "zai"
+[[provider]]
+name = "provider-c"
+base_url = "http://127.0.0.1:{GW}/v1"
+api_key = "k"
+quota_provider = "minimax"
+[[provider]]
+name = "local-a"
+base_url = "http://127.0.0.1:{GW}/v1"
+api_key = "k"
+[[provider]]
+name = "local-b"
+base_url = "http://127.0.0.1:{GW}/v1"
+api_key = "k"
+
+[[group]]
+name = "claude"
+  [[group.deployment]]
+  provider = "provider-a"
+  model = "answer-claude"
+[[group]]
+name = "glm"
+  [[group.deployment]]
+  provider = "provider-b"
+  model = "answer-glm"
+[[group]]
+name = "mm"
+  [[group.deployment]]
+  provider = "provider-c"
+  model = "answer-mm"
+[[group]]
+name = "mm-quota"
+  [[group.deployment]]
+  provider = "provider-c"
+  model = "quota-mm"
+[[group]]
+name = "local"
+  [[group.deployment]]
+  provider = "local-a"
+  model = "answer-local"
+  vision = false
+[[group]]
+name = "hs"
+fallbacks = ["glm"]
+  [[group.deployment]]
+  provider = "local-b"
+  model = "slow-hs"
+
+[[smart]]
+alias = "auto"
+local = "local"
+low_pct = 20
+windows = ["5h", "7d"]
+candidates = ["claude", "glm", "mm"]
+  [[smart.reserve]]
+  model = "claude"
+  pct = 10
+
+[[smart]]
+alias = "auto-dry"
+local = "local"
+windows = ["5h", "7d"]
+candidates = ["mm-quota"]
+
+[[smart]]
+alias = "auto-weighted"
+local = "local"
+low_pct = 20
+windows = ["5h", "7d"]
+candidates = ["claude", "glm", "mm"]
+  [smart.bonus]
+  claude = 20
+  glm = -5
+"""
+
+STATE = {"quota": {}, "paused": {}}
+
+
+class Prom(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        q = parse_qs(urlparse(self.path).query).get("query", [""])[0]
+        rows = []
+        if q == "ai_quota_remaining_percent":
+            for prov, wins in STATE["quota"].items():
+                for w, v in wins.items():
+                    rows.append({"metric": {"provider": prov, "window": w}, "value": [0, str(v)]})
+        elif q == "llm_paused":
+            for host, v in STATE["paused"].items():
+                rows.append({"metric": {"host": host}, "value": [0, str(v)]})
+        b = json.dumps({"status": "success", "data": {"resultType": "vector", "result": rows}}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+
+# stickiness is kept in the pin Redis (shared between tgr nodes, survives a restart)
+redis = subprocess.Popen(["redis-server", "--port", str(REDIS), "--save", "", "--appendonly", "no"], stdout=subprocess.DEVNULL)
+prom = ThreadingHTTPServer(("127.0.0.1", PROM), Prom)
+threading.Thread(target=prom.serve_forever, daemon=True).start()
+open("/tmp/tgr-smart-e2e.toml", "w").write(CFG)
+env = dict(os.environ, TGR_TEST_CLIENT_KEY="sk-smart")
+gw = subprocess.Popen([sys.executable, os.path.join(HERE, "fake_gateway.py"), str(GW)])
+tgr = None
+fails = 0
+
+
+def check(label, cond, extra=None):
+    global fails
+    if not cond:
+        fails += 1
+        print("FAIL " + label + "  -> " + str(extra() if callable(extra) else extra))
+    else:
+        print("ok   " + label)
+
+
+def calls():
+    return [c["model"] for c in json.load(urllib.request.urlopen(f"http://127.0.0.1:{GW}/calls"))]
+
+
+def chat(model, text="hi", stream=False, msgs=None, images=0):
+    content = [{"type": "text", "text": text}] + [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}] * images
+    body = {"model": model, "stream": stream, "messages": msgs or [{"role": "user", "content": content}]}
+    req = urllib.request.Request(f"http://127.0.0.1:{TGR}/v1/chat/completions", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json", "Authorization": "Bearer sk-smart"})
+    try:
+        r = urllib.request.urlopen(req, timeout=60)
+        return {"status": r.status, "hdr": {k.lower(): v for k, v in r.headers.items()}, "raw": r.read().decode()}
+    except urllib.error.HTTPError as e:
+        return {"status": e.code, "hdr": {k.lower(): v for k, v in e.headers.items()}, "raw": e.read().decode()}
+
+
+def start():
+    global tgr
+    tgr = subprocess.Popen([os.path.join(ROOT, "target/release/tgr"), "/tmp/tgr-smart-e2e.toml"],
+                           stderr=open("/tmp/tgr-smart-e2e.log", "a"), env=env)
+    time.sleep(1.5)
+
+
+def restart():
+    tgr.terminate()
+    tgr.wait()
+    start()
+
+
+
+try:
+    start()
+    calls()
+    # --- no quota data: the preference order ------------------------------------------------
+    r = chat("auto", "hi")
+    check("no quota data -> first candidate (claude)", r["status"] == 200 and r["hdr"].get("x-tgr-rung") == "claude" and r["hdr"].get("x-tgr-smart-stick") == "new", lambda: (r["status"], r["hdr"]))
+    calls()
+
+    # --- quota balancing among healthy providers: highest remaining quota first -------------
+    STATE["quota"] = {"claude": {"5h": 60, "7d": 60}, "zai": {"5h": 95, "7d": 95}, "minimax": {"5h": 70, "7d": 70}}
+    restart()
+    r = chat("auto", "quota-balanced fresh conv")
+    check("healthy quota order -> highest remaining quota (glm 95% > mm 70% > claude 60%)", r["hdr"].get("x-tgr-rung") == "glm" and calls() == ["answer-glm"], lambda: (r["hdr"].get("x-tgr-rung"), calls()))
+    # with bonus: claude 60+20=80 vs mm 70+0=70 vs glm 95-5=90 -> glm still wins at 90;
+    # at claude=65 (85) vs mm=70 (70) vs glm=80 (75) -> claude wins
+    STATE["quota"] = {"claude": {"5h": 65, "7d": 65}, "zai": {"5h": 80, "7d": 80}, "minimax": {"5h": 70, "7d": 70}}
+    restart()
+    r = chat("auto-weighted", "weighted fresh conv")
+    check("quality bonus prefers claude (65+20=85) over glm (80-5=75) and mm (70)", r["hdr"].get("x-tgr-rung") == "claude" and calls() == ["answer-claude"], lambda: (r["hdr"].get("x-tgr-rung"), calls()))
+
+    # --- quota: a provider low on quota moves behind the healthy ones -----------------------
+    STATE["quota"] = {"claude": {"5h": 0, "7d": 60}, "zai": {"5h": 90, "7d": 80}, "minimax": {"5h": 50, "7d": 50}}
+    restart()  # quotas are read at start and every 10-30 s
+    r = chat("auto", "a new conversation")
+    check("claude 5h window spent -> a new conversation goes to glm", r["hdr"].get("x-tgr-rung") == "glm" and calls() == ["answer-glm"], lambda: (r["hdr"].get("x-tgr-rung"), calls()))
+
+    # --- stickiness: the conversation stays on glm when claude is healthy again -------------
+    STATE["quota"] = {"claude": {"5h": 95, "7d": 95}, "zai": {"5h": 80, "7d": 80}, "minimax": {"5h": 50, "7d": 50}}
+    restart()
+    conv = [{"role": "user", "content": "a new conversation"}, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "go on"}]
+    r = chat("auto", msgs=conv)
+    check("same conversation stays on its model (glm) after a restart, claude higher quota now", r["hdr"].get("x-tgr-rung") == "glm" and r["hdr"].get("x-tgr-smart-stick") == "stay", lambda: (r["hdr"].get("x-tgr-rung"), r["hdr"].get("x-tgr-smart-stick")))
+    r = chat("auto", "yet another conversation")
+    check("a different conversation starts on the highest-quota candidate (claude 95%)", r["hdr"].get("x-tgr-rung") == "claude", lambda: r["hdr"].get("x-tgr-rung"))
+    # glm's quota turns low -> the conversation moves
+    STATE["quota"] = {"claude": {"5h": 90, "7d": 90}, "zai": {"5h": 0, "7d": 80}, "minimax": {"5h": 50, "7d": 50}}
+    restart()
+    r = chat("auto", msgs=conv + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}])
+    check("its model's quota turns low -> conversation moves (to claude)", r["hdr"].get("x-tgr-rung") == "claude" and r["hdr"].get("x-tgr-smart-stick") == "move_quota", lambda: (r["hdr"].get("x-tgr-rung"), r["hdr"].get("x-tgr-smart-stick")))
+    r = chat("auto", msgs=conv + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "more"}])
+    check("... and then stays on the model it moved to", r["hdr"].get("x-tgr-rung") == "claude" and r["hdr"].get("x-tgr-smart-stick") == "stay", lambda: (r["hdr"].get("x-tgr-rung"), r["hdr"].get("x-tgr-smart-stick")))
+    calls()
+
+    # --- reserve: claude below its reserve goes behind the healthy ones -----------------------
+    STATE["quota"] = {"claude": {"5h": 5, "7d": 8}, "zai": {"5h": 80, "7d": 80}}
+    restart()
+    r = chat("auto", "fresh conversation with claude reserved")
+    check("claude below its 10% reserve -> glm serves", r["hdr"].get("x-tgr-rung") == "glm", lambda: (r["hdr"].get("x-tgr-rung"), calls()))
+    calls()
+
+    # --- local is the last step: only when every paid candidate failed -----------------------
+    STATE["quota"] = {}
+    restart()
+    r = chat("auto-dry", "anything")
+    c = calls()
+    check("paid candidate 429 -> local serves as the last step", r["status"] == 200 and r["hdr"].get("x-tgr-rung") == "local" and c == ["quota-mm", "answer-local"], lambda: (r["status"], r["hdr"].get("x-tgr-rung"), c))
+    r = chat("auto", "hi")
+    c = calls()
+    check("local is never first: a healthy paid model serves", r["hdr"].get("x-tgr-rung") != "local" and "answer-local" not in c, lambda: (r["hdr"].get("x-tgr-rung"), c))
+
+    # --- images skip text-only models ----------------------------------------------------------
+    r = chat("auto-dry", "look", images=1)
+    c = calls()
+    check("image request: text-only local is not in the plan (502 after the paid 429)", r["status"] in (429, 502) and "answer-local" not in c, lambda: (r["status"], c))
+
+    # --- streaming works the same way ----------------------------------------------------------
+    r = chat("auto", "stream me", stream=True)
+    check("streamed auto request served", r["status"] == 200 and "data: [DONE]" in r["raw"], lambda: (r["status"], r["raw"][:200]))
+    calls()
+
+    # --- /v1/models lists auto -------------------------------------------------------------------
+    req = urllib.request.Request(f"http://127.0.0.1:{TGR}/v1/models", headers={"Authorization": "Bearer sk-smart"})
+    ids = [m["id"] for m in json.load(urllib.request.urlopen(req))["data"]]
+    check("/v1/models lists auto", "auto" in ids and "auto-dry" in ids, lambda: ids)
+
+    # --- metrics + log ----------------------------------------------------------------------------
+    m = urllib.request.urlopen(f"http://127.0.0.1:{METRICS}/metrics").read().decode()
+    check("tgr_smart_stick_total + tgr_smart_served_total", 'tgr_smart_stick_total{alias="auto",result="new"}' in m and 'tgr_smart_served_total{alias="auto",model=' in m, lambda: [l for l in m.splitlines() if "smart" in l])
+    log = open("/tmp/tgr-smart-e2e.log").read()
+    check("plan logged", "[smart] alias=auto est_tokens=" in log and "stick=stay" in log and "plan=[" in log, lambda: log[-300:])
+
+    # --- compaction on auto: rerouted to local, falls back to auto when local is paused ------
+    SUM = [{"role": "system", "content": "You are a context summarization assistant."},
+           {"role": "user", "content": "Here is a conversation to summarize: [User]: hi [Assistant]: hello"}]
+    calls()
+    r = chat("auto", msgs=SUM)
+    check("auto compaction reroutes to local", r["status"] == 200 and r["hdr"].get("x-tgr-rung") == "local" and calls() == ["answer-local"], lambda: (r["status"], r["hdr"].get("x-tgr-rung"), calls()))
+
+    # --- pause gate: llm_paused = 1 skips the local providers at once ----------------------------
+    calls()
+    STATE["paused"] = {"gpu-node": 0}
+    r0 = time.time()
+    r = chat("hs", "memory job")
+    took0 = time.time() - r0
+    c0 = calls()
+    STATE["paused"] = {"gpu-node": 1}
+    restart()
+    r0 = time.time()
+    r = chat("hs", "memory job")
+    took1 = time.time() - r0
+    c1 = calls()
+    check("not paused: the local deployment is tried first", c0[:1] == ["slow-hs"], lambda: c0)
+    check("paused: local deployment skipped at once, fallback serves", r["status"] == 200 and c1 == ["answer-glm"] and took1 < 2.0, lambda: (r["status"], c1, round(took1, 2)))
+    # while local is paused, auto compaction falls back to auto (paid model), NOT 404!
+    calls()
+    r_fb = chat("auto", msgs=SUM)
+    c_fb = calls()
+    check("auto compaction when local is paused -> falls back to auto (paid model)", r_fb["status"] == 200 and r_fb["hdr"].get("x-tgr-summary-fallback") == "auto" and c_fb == ["answer-claude"], lambda: (r_fb["status"], r_fb["hdr"], c_fb))
+    log = open("/tmp/tgr-smart-e2e.log").read()
+    check("pause logged", "pause-gate: paused providers=[local-a,local-b]" in log, lambda: [l for l in log.splitlines() if "pause" in l][-3:])
+    STATE["paused"] = {"gpu-node": 0}
+    time.sleep(11)  # the gate polls every 10 s while pause_providers is configured
+    chat("hs", "memory job")
+    c2 = calls()
+    check("unpaused: local deployment back without a restart", c2[:1] == ["slow-hs"], lambda: c2)
+finally:
+    if tgr:
+        tgr.terminate()
+    gw.terminate()
+    redis.terminate()
+    prom.shutdown()
+print("\n" + ("all passed" if not fails else f"{fails} FAILED"))
+sys.exit(1 if fails else 0)

@@ -1,0 +1,170 @@
+# Example tgr configuration. Copy to tgr.toml (git-ignored) and run:
+#   tgr tgr.toml
+#
+# Supports two modes:
+#   mode = "native"  — talk directly to OpenAI-compatible and Google Gemini providers
+#   mode = "gateway" — sit in front of an existing OpenAI-compatible gateway (set `upstream`)
+
+listen = "127.0.0.1:4090"
+mode = "native"
+
+# Optional separate file containing [[provider]], [[group]], and [[group_alias]] tables.
+# model_config = "tgr-model.toml"
+
+# Optional fallback gateway URL (empty in pure native mode; unknown models return 404).
+upstream = ""
+
+# ------------------------------------------------------------------------------
+# Client authentication (required in mode = "native")
+# ------------------------------------------------------------------------------
+# Preferred: named per-client keys so every metric and log line carries `client="<name>"`.
+[[client]]
+name = "cli"
+key_env = "TGR_CLIENT_CLI"
+
+[[client]]
+name = "worker"
+key_env = "TGR_CLIENT_WORKER"
+
+# Optional shared fallback key (requests using it are labelled `client="legacy"`).
+# Leave empty once every caller has its own [[client]] entry.
+client_auth_env = ""
+# client_auth_keys = ["sk-local-dev-key"]
+
+# ------------------------------------------------------------------------------
+# Refusal replay, pinning, parking, and timeouts
+# ------------------------------------------------------------------------------
+# Hold streamed answers on non-final rungs until this many characters arrive (or the answer
+# finishes / starts a tool call) so refusals can be dropped before the client sees anything.
+hold_chars = 120
+
+# After a refusal, later turns of the same conversation start on the rung that answered.
+pin_minutes = 60
+
+# Share pins and 429 parks across multiple tgr instances via Redis (optional).
+# Password is read from TGR_PIN_REDIS_PASSWORD if pin_redis_password is empty.
+# pin_redis_url = "redis://127.0.0.1:6379/0"
+
+# Clamp 429 park durations (parsed from upstream reset headers/bodies) to these bounds.
+park_min_secs = 15
+park_max_secs = 21600
+
+# Optional LLM judge for ambiguous refusals ("I can't run the tests because...").
+# Empty list disables the judge (wording rules only).
+judge = []
+judge_timeout_secs = 12
+judge_max_tokens = 512
+
+rung_timeout_secs = 45
+first_byte_timeout_secs = 300
+idle_timeout_secs = 300
+connect_retry_secs = 20
+max_body_mb = 512
+
+# ------------------------------------------------------------------------------
+# Observability, quota awareness, and host/pause guards
+# ------------------------------------------------------------------------------
+# Prometheus metrics (/metrics, /healthz, /readyz). Empty = disabled.
+metrics_listen = "127.0.0.1:9091"
+
+# Prometheus URL exposing ai_quota_status / ai_quota_remaining_percent / pause_metric.
+# prom_url = "http://127.0.0.1:9090"
+# exporter_verdict = true
+# exporter_ignore = []
+
+# Probe local/private-network provider hosts and skip deployments whose host is unreachable.
+host_guard = true
+host_guard_secs = 15
+
+# Deliberate GPU pause gate: host label on `pause_metric` -> tgr providers to skip at once.
+# pause_metric = "llm_paused"
+# [pause_providers]
+# gpu-node = ["local-llama"]
+
+# ------------------------------------------------------------------------------
+# Request rewrites (native mode)
+# ------------------------------------------------------------------------------
+[rewrite]
+enabled = true
+img_keep_max = 20
+img_keep_bytes = 16777216
+summary_lanes = ["main", "auto"]
+summary_target = "local"
+summary_max_est = 38000.0
+thinking_floor = 2048
+
+# ------------------------------------------------------------------------------
+# Providers & model groups (can also live in `model_config`)
+# ------------------------------------------------------------------------------
+[[provider]]
+name = "anthropic-proxy"
+api = "openai"
+base_url = "https://api.example.com/v1"
+api_key_env = "ANTHROPIC_PROXY_KEY"
+quota_provider = "claude"
+
+[[provider]]
+name = "google"
+api = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+api_key_env = "GEMINI_API_KEY"
+quota_provider = "gemini"
+
+[[provider]]
+name = "local-llama"
+api = "openai"
+base_url = "http://127.0.0.1:8000/v1"
+api_key = "local"
+
+[[group]]
+name = "claude-opus"
+  [[group.deployment]]
+  provider = "anthropic-proxy"
+  model = "claude-opus"
+  context_window = 1000000
+  timeout_secs = 60
+
+[[group]]
+name = "gemini-flash"
+  [[group.deployment]]
+  provider = "google"
+  model = "gemini-2.5-flash"
+  context_window = 1000000
+
+[[group]]
+name = "local"
+  [[group.deployment]]
+  provider = "local-llama"
+  model = "local-qwen"
+  vision = false
+  context_window = 262144
+  max_parallel = 2
+
+# ------------------------------------------------------------------------------
+# Static refusal-replaying ladder
+# ------------------------------------------------------------------------------
+[[ladder]]
+alias = "main"
+rungs = [
+  { model = "claude-opus", timeout_secs = 180 },
+  { model = "gemini-flash", timeout_secs = 90 },
+  { model = "local", vision = false, timeout_secs = 120 },
+]
+
+# ------------------------------------------------------------------------------
+# Quota-aware sticky router (model = "auto")
+# ------------------------------------------------------------------------------
+[[smart]]
+alias = "auto"
+order = "quota"          # "quota" (remaining% + bonus) or "preference" (list order)
+low_pct = 20
+windows = ["5h", "24h", "7d"]
+stick_minutes = 120
+candidates = ["claude-opus", "gemini-flash"]
+local = "local"          # last step only, when every subscription candidate fails
+  [[smart.reserve]]
+  model = "claude-opus"
+  pct = 10
+  [smart.bonus]
+  claude-opus = 20
+  gemini-flash = 0

@@ -1,0 +1,18 @@
+# Example systemd user unit for tgr.
+#   install -Dm644 deploy/tgr.service ~/.config/systemd/user/tgr.service
+#   systemctl --user daemon-reload && systemctl --user enable --now tgr
+[Unit]
+Description=tgr - Rust LLM router
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=/etc/tgr/env
+ExecStart=%h/tgr/bin/tgr %h/tgr/tgr.toml
+Restart=always
+RestartSec=2
+StandardError=append:%h/tgr/tgr.log
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,7 @@
+/target
+/bin
+tgr.toml
+tgr-model.toml
+tgr.env
+*.log
+*.bak-*
