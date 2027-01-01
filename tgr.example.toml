@@ -111,11 +111,11 @@ thinking_floor = 2048
 # Providers & model groups (can also live in `model_config`)
 # ------------------------------------------------------------------------------
 [[provider]]
-name = "anthropic-proxy"
+name = "openai"
 api = "openai"
-base_url = "https://api.example.com/v1"
-api_key_env = "ANTHROPIC_PROXY_KEY"
-quota_provider = "claude"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+quota_provider = "openai"
 
 [[provider]]
 name = "google"
@@ -131,11 +131,11 @@ base_url = "http://127.0.0.1:8000/v1"
 api_key = "local"
 
 [[group]]
-name = "claude-opus"
+name = "flagship"
   [[group.deployment]]
-  provider = "anthropic-proxy"
-  model = "claude-opus"
-  context_window = 1000000
+  provider = "openai"
+  model = "gpt-4o"
+  context_window = 128000
   timeout_secs = 60
 
 [[group]]
@@ -160,7 +160,7 @@ name = "local"
 [[ladder]]
 alias = "main"
 rungs = [
-  { model = "claude-opus", timeout_secs = 180 },
+  { model = "flagship", timeout_secs = 180 },
   { model = "gemini-flash", timeout_secs = 90 },
   { model = "local", vision = false, timeout_secs = 120 },
 ]
@@ -174,11 +174,11 @@ order = "quota"          # "quota" (remaining% + bonus) or "preference" (list or
 low_pct = 20
 windows = ["5h", "24h", "7d"]
 stick_minutes = 120
-candidates = ["claude-opus", "gemini-flash"]
-local = "local"          # last step only, when every subscription candidate fails
+candidates = ["flagship", "gemini-flash"]
+local = "local"          # last step only, when every cloud candidate fails
   [[smart.reserve]]
-  model = "claude-opus"
+  model = "flagship"
   pct = 10
   [smart.bonus]
-  claude-opus = 20
+  flagship = 20
   gemini-flash = 0

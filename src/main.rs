@@ -1194,14 +1194,11 @@ mod pin_tests {
         // Live pin still returns its model.
         app.pins.lock().unwrap().insert(
             mk.clone(),
-            (
-                "claude-pro-opus".into(),
-                Instant::now() + Duration::from_secs(60),
-            ),
+            ("model-a".into(), Instant::now() + Duration::from_secs(60)),
         );
         assert_eq!(
             pin_get(&app, "auto#stick", 42).await.as_deref(),
-            Some("claude-pro-opus")
+            Some("model-a")
         );
     }
 }
