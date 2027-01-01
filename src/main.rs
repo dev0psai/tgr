@@ -1487,6 +1487,26 @@ async fn gauges(app: &App) -> String {
             ));
         }
     }
+    if !app.cfg.smart.is_empty() {
+        out.push_str("# HELP tgr_smart_rank Order a new conversation would try the candidates right now, per tier (position 1 = first; live quota + bonus). provider = ai-quota exporter name.\n# TYPE tgr_smart_rank gauge\n");
+        let quotas = app.quotas.lock().unwrap().clone();
+        for sm in &app.cfg.smart {
+            for tier in [smart::Tier::Light, smart::Tier::Normal, smart::Tier::Hard] {
+                for (i, (model, provider)) in
+                    smart::rank(&app.cfg, sm, tier, &quotas).iter().enumerate()
+                {
+                    out.push_str(&format!(
+                        "tgr_smart_rank{{alias=\"{}\",tier=\"{}\",position=\"{}\",model=\"{}\",provider=\"{}\"}} 1\n",
+                        obs::esc(&sm.alias),
+                        tier.as_str(),
+                        i + 1,
+                        obs::esc(model),
+                        obs::esc(provider)
+                    ));
+                }
+            }
+        }
+    }
     out.push_str(&obs::build_info(&app.cfg));
     out.push_str(&format!(
         "# HELP tgr_config_info Config identity. sha = bytes of tgr.toml + model_config (differs per host by design: listen IPs, rewritten provider URLs). routing_sha = ladders, groups, deployments and routing tunables without host-specific addresses: must be equal on every node.\n# TYPE tgr_config_info gauge\ntgr_config_info{{sha=\"{}\",routing_sha=\"{}\"}} 1\n",

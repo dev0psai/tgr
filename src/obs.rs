@@ -10,6 +10,7 @@
 //!   tgr_park_active{provider,model}, tgr_park_until_seconds{provider,model,reason}
 //!   tgr_provider_spent{provider}, tgr_host_unreachable{hostport}
 //!   tgr_ladder_rung_info{alias,position,rung,provider} 1
+//!   tgr_smart_rank{alias,tier,position,model,provider} 1   live order for a new conversation
 //!   tgr_build_info{version,commit,mode} 1, tgr_config_info{sha} 1
 //! Histograms:
 //!   tgr_upstream_ttft_seconds{provider}       request sent -> first answer byte (text/reasoning/tool call)

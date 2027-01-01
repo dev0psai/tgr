@@ -458,6 +458,28 @@ pub fn plan_for_tier(
     plan
 }
 
+/// The order a new conversation of this tier would try the candidates right now, each with the
+/// exporter provider names behind it (`local` for the last-step model). For the
+/// `tgr_smart_rank` gauge: no request, so nothing is left out for size or images.
+pub fn rank(
+    cfg: &Config,
+    smart: &Smart,
+    tier: Tier,
+    quotas: &HashMap<String, Quota>,
+) -> Vec<(String, String)> {
+    plan_for_tier(cfg, smart, false, 0, tier, quotas)
+        .into_iter()
+        .map(|m| {
+            let provider = if m == smart.local {
+                "local".to_string()
+            } else {
+                providers_of(cfg, &m).join(",")
+            };
+            (m, provider)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,6 +551,34 @@ mod tests {
     fn plan_for(images: bool, est: u64, qs: &[(&str, &[(&str, f64)])]) -> Vec<String> {
         let c = cfg();
         plan(&c, &c.smart[0], images, est, &quotas(qs))
+    }
+
+    #[test]
+    fn rank_follows_live_quota_and_names_exporter_providers() {
+        let c = cfg();
+        let r = |qs: &[(&str, &[(&str, f64)])]| -> Vec<String> {
+            rank(&c, &c.smart[0], Tier::Hard, &quotas(qs))
+                .into_iter()
+                .map(|(m, p)| format!("{m}={p}"))
+                .collect()
+        };
+        assert_eq!(
+            r(&[
+                ("claude", &[("5h", 90.0), ("7d", 90.0)]),
+                ("zai", &[("5h", 50.0), ("7d", 50.0)]),
+                ("minimax", &[("5h", 70.0), ("7d", 70.0)]),
+            ]),
+            ["claude=claude", "mm=minimax", "glm=zai", "qwen=local"]
+        );
+        // a window at 0 moves the provider behind the healthy ones, still before local
+        assert_eq!(
+            r(&[
+                ("claude", &[("5h", 0.0), ("7d", 90.0)]),
+                ("zai", &[("5h", 50.0), ("7d", 50.0)]),
+                ("minimax", &[("5h", 70.0), ("7d", 70.0)]),
+            ]),
+            ["mm=minimax", "glm=zai", "claude=claude", "qwen=local"]
+        );
     }
 
     #[test]
