@@ -200,9 +200,11 @@ def calls():
     return [c["model"] for c in raw_calls()]
 
 
-def chat(model, text="hi", stream=False, msgs=None, images=0):
+def chat(model, text="hi", stream=False, msgs=None, images=0, tools=None):
     content = [{"type": "text", "text": text}] + [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}] * images
     body = {"model": model, "stream": stream, "messages": msgs or [{"role": "user", "content": content}]}
+    if tools:
+        body["tools"] = tools
     req = urllib.request.Request(f"http://127.0.0.1:{TGR}/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json", "Authorization": "Bearer sk-smart"})
     try:
@@ -423,6 +425,15 @@ try:
         and "[security-redacted]" in log_red,
         lambda: (r_red["status"], r_red["hdr"], rc_red, sent_json[:250]),
     )
+    # Short planning ask with tools -> Hard directly (claude 40+70=110 > mm 90 > glm 85-50=35).
+    # The same ask without the keyword is Normal and goes to mm (90 > glm 85 > claude 40+10=50).
+    STATE["quota"] = {"claude": {"5h": 40, "7d": 40}, "zai": {"5h": 85, "7d": 85}, "minimax": {"5h": 90, "7d": 90}}
+    restart()
+    bash_tool = [{"type": "function", "function": {"name": "bash"}}]
+    r_go = chat("auto-tiered", msgs=[{"role": "user", "content": "go"}], tools=bash_tool)
+    check("tiered control: no keyword -> not hard, not claude", r_go["hdr"].get("x-tgr-rung") != "claude" and r_go["hdr"].get("x-tgr-smart-tier") != "hard", lambda: r_go["hdr"])
+    r_plan = chat("auto-tiered", msgs=[{"role": "user", "content": "plan the auth refactor"}], tools=[{"type": "function", "function": {"name": "bash"}}])
+    check("tiered plan keyword -> hard (claude)", r_plan["hdr"].get("x-tgr-rung") == "claude" and r_plan["hdr"].get("x-tgr-smart-tier") == "hard", lambda: r_plan["hdr"])
 finally:
     if tgr:
         tgr.terminate()

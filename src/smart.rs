@@ -17,8 +17,10 @@
 //! Each planned model is walked like a ladder rung (refusal check, fallbacks, parks).
 
 use crate::config::{Config, Smart};
+use regex::Regex;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 /// Quota readings of one provider, from the ai-quota exporter.
 #[derive(Debug, Clone, Default)]
@@ -142,6 +144,15 @@ pub fn classify(req: &Value, est_tokens: u64, images: bool) -> Tier {
     }
     let newlines = last_user.bytes().filter(|&b| b == b'\n').count();
     let low = last_user.to_ascii_lowercase();
+    static HARD_INTENT: OnceLock<Regex> = OnceLock::new();
+    let hard_intent = HARD_INTENT
+        .get_or_init(|| {
+            Regex::new(
+                r"(?i)\b(?:plan|planning|architect|architecture|design|refactor|debug|debugging|audit|investigate|root\s+cause|migrate|migration)\b",
+            )
+            .unwrap()
+        })
+        .is_match(&last_user);
     let has_code_or_trace = last_user.chars().count() >= 250
         || newlines >= 3
         || [
@@ -162,8 +173,9 @@ pub fn classify(req: &Value, est_tokens: u64, images: bool) -> Tier {
 
     if images
         || matches!(effort.as_str(), "xhigh" | "max")
-        || (effort == "high" && (est_tokens >= 60_000 || tool_turns >= 3 || has_code_or_trace))
-        || (has_tools && (est_tokens >= 120_000 || tool_turns >= 6))
+        || (effort == "high"
+            && (est_tokens >= 60_000 || tool_turns >= 3 || has_code_or_trace || hard_intent))
+        || (has_tools && (est_tokens >= 120_000 || tool_turns >= 6 || hard_intent))
     {
         return Tier::Hard;
     }
@@ -748,6 +760,15 @@ mod tests {
         assert_eq!(classify(&xh, 5_000, false), Tier::Hard);
         let code_high = json!({"reasoning_effort": "high", "tools": [{"type": "function"}], "messages": [{"role": "user", "content": "debug:\n```rust\nfn main() {}\n```"}]});
         assert_eq!(classify(&code_high, 5_000, false), Tier::Hard);
+        // Planning/design intent with tools or high reasoning -> Hard; casual chat without tools/high -> Light
+        let plan_high = json!({"reasoning_effort": "high", "tools": [{"type": "function"}], "messages": [{"role": "user", "content": "plan the migration"}]});
+        assert_eq!(classify(&plan_high, 5_000, false), Tier::Hard);
+        let plan_casual =
+            json!({"messages": [{"role": "user", "content": "what is my phone plan?"}]});
+        assert_eq!(classify(&plan_casual, 100, false), Tier::Light);
+        // Substring like "planet" must not match word-boundary "plan"
+        let planet_high = json!({"reasoning_effort": "high", "tools": [{"type": "function"}], "messages": [{"role": "user", "content": "planet"}]});
+        assert_eq!(classify(&planet_high, 5_000, false), Tier::Normal);
         assert_eq!(classify(&light, 5_000, true), Tier::Hard);
 
         // With hard_bonus + light_bonus + stick_upgrade:
