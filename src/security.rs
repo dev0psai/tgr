@@ -145,14 +145,16 @@ fn accept_bearer(caps: &regex::Captures<'_>) -> bool {
     accept_mixed_secret(val)
 }
 
-/// Strict filter for generic JSON `"key": "<value>"` fields so random vendor API keys are caught
-/// without false-positiving on hashes, UUIDs, camelCase identifiers, paths, or URLs.
-fn accept_generic_key(caps: &regex::Captures<'_>) -> bool {
-    let Some(val) = caps.get(1).map(|m| m.as_str()) else {
-        return false;
-    };
+fn accept_generic_value(val: &str) -> bool {
     if val.len() < 32 || !accept_mixed_secret(val) {
         return false;
+    }
+    // File paths like hosts/b550/monitoring/Ai_Quota_Exporter_V2.py are not secrets.
+    if val.contains('/') {
+        const EXTENSIONS: &[&str] = &[".py", ".ts", ".js", ".json", ".md", ".rs", ".go", ".sh", ".yaml", ".yml", ".toml", ".html", ".css", ".lock", ".txt"];
+        if EXTENSIONS.iter().any(|ext| val.ends_with(ext)) {
+            return false;
+        }
     }
     let mut digits = 0usize;
     let mut lowers = 0usize;
@@ -180,6 +182,44 @@ fn accept_generic_key(caps: &regex::Captures<'_>) -> bool {
         }
     }
     digits >= 2 && lowers >= 3 && uppers >= 3 && has_non_hex && unique >= 16
+}
+
+/// Strict filter for generic JSON `"key": "<value>"` fields so random vendor API keys are caught
+/// without false-positiving on hashes, UUIDs, camelCase identifiers, paths, or URLs.
+fn accept_generic_key(caps: &regex::Captures<'_>) -> bool {
+    let Some(val) = caps.get(1).map(|m| m.as_str()) else {
+        return false;
+    };
+    accept_generic_value(val)
+}
+
+/// For the main `secret_assignment` rule: camelCase names (`apiKey = <expression>`) with an
+/// unquoted value must pass the strict generic-key randomness check, otherwise code like
+/// `const apiKey = getApiKeyFromVault1234567890;` false-positives. Quoted values and
+/// UPPER_SNAKE names keep the looser `accept_assignment` check.
+fn accept_camel_assignment(caps: &regex::Captures<'_>) -> bool {
+    let Some(full) = caps.get(0).map(|m| m.as_str()) else {
+        return false;
+    };
+    let Some(val) = caps.get(1).map(|m| m.as_str()) else {
+        return false;
+    };
+    if !accept_assignment(caps) {
+        return false;
+    }
+    // Find the name (before `:` or `=`) and whether the value was quoted.
+    let Some(sep_idx) = full.find([':', '=']) else {
+        return true;
+    };
+    let name = full[..sep_idx].trim_end_matches(['"', '\'']);
+    let rest = &full[sep_idx + 1..];
+    let quoted = rest.trim_start().starts_with(['"', '\'']);
+    let is_camel = name.bytes().any(|b| b.is_ascii_lowercase()) && name.bytes().any(|b| b.is_ascii_uppercase());
+    if is_camel && !quoted {
+        // Apply strict randomness: 32+ chars, digits, mixed case, non-hex, 16+ unique.
+        return accept_generic_value(val);
+    }
+    true
 }
 
 fn builtin_rules() -> &'static [BuiltinRule] {
@@ -255,7 +295,7 @@ fn builtin_rules() -> &'static [BuiltinRule] {
                     r#"(?i)(?:\b|_)(?:api_?key|api_?secret|secret_?key|private_?key|access_?token|refresh_?token|client_?secret|master_?key|(?:db|database|redis)_?password|auth_?token|signing_?key|bot_?token|webhook_?secret|oauth_?token)["']?\s*[:=]\s*["']?([A-Za-z0-9/+_.-]{20,})["']?"#,
                 )
                 .unwrap(),
-                accept: accept_assignment,
+                accept: accept_camel_assignment,
             },
             BuiltinRule {
                 name: "secret_assignment",
@@ -974,6 +1014,29 @@ mod tests {
             scan(
                 &c,
                 &json!({"messages": [{"role": "user", "content": "{\"client_secret\": \"k9X2mP7qR4vL8nT1wZ5cA3\"}"}]})
+            ),
+            vec!["secret_assignment"]
+        );
+        // False positives: file path in JSON "key" field, and unquoted camelCase expression.
+        assert_eq!(
+            scan(
+                &c,
+                &json!({"messages": [{"role": "user", "content": "{\"key\": \"hosts/b550/monitoring/Ai_Quota_Exporter_V2.py\"}"}]})
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            scan(
+                &c,
+                &json!({"messages": [{"role": "user", "content": "const apiKey = getApiKeyFromVault1234567890;"}]})
+            ),
+            Vec::<String>::new()
+        );
+        // Real camelCase unquoted key still matches (32+ chars, random).
+        assert_eq!(
+            scan(
+                &c,
+                &json!({"messages": [{"role": "user", "content": concat!("const apiKey = ", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V2w3X4y5Z6")}]})
             ),
             vec!["secret_assignment"]
         );
