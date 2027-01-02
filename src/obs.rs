@@ -541,9 +541,12 @@ pub fn routing_fingerprint(cfg: &Config) -> String {
     }
     if cfg.security.enabled {
         s.push_str(&format!(
-            "security target={} builtin={} extra={:?} ignore={:?} skip_over={}\n",
+            "security target={} builtin={} scan_system={} env_secrets={} env_file={:?} extra={:?} ignore={:?} skip_over={}\n",
             cfg.security.target,
             cfg.security.builtin_rules,
+            cfg.security.scan_system,
+            cfg.security.env_secrets,
+            cfg.security.env_file,
             cfg.security.extra_patterns,
             cfg.security.ignore_patterns,
             cfg.security.skip_target_over_tokens

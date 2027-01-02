@@ -325,10 +325,11 @@ pub enum SecurityFallback {
     Redact,
 }
 
-/// Pre-routing credential/secret guard (`[security]`). When enabled, scans non-system messages
-/// (user prompts, assistant replies, tool outputs, tool-call arguments) for high-confidence
-/// credentials and routes matching requests exclusively to `target` with fallbacks disabled
-/// (or anonymises and falls back to cloud if `on_unavailable = "redact"`).
+/// Pre-routing credential/secret guard (`[security]`). When enabled, scans messages (user,
+/// assistant, tool outputs, tool-call arguments, and system/developer prompts unless
+/// `scan_system = false`) for high-confidence credentials and routes matching requests exclusively
+/// to `target` with fallbacks disabled (or anonymises and falls back to cloud if
+/// `on_unavailable = "redact"`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Security {
@@ -340,6 +341,14 @@ pub struct Security {
     pub on_unavailable: SecurityFallback,
     /// Enable the built-in credential detectors (private keys, cloud/API tokens, JWTs, URL creds).
     pub builtin_rules: bool,
+    /// Scan and redact `system` and `developer` messages in addition to conversation turns.
+    pub scan_system: bool,
+    /// Exact-value matching for secret environment variables (from process env and `env_file`),
+    /// reporting only the variable name (`env:<VAR>`) and never the value.
+    pub env_secrets: bool,
+    /// Optional `KEY=VALUE` env file (e.g. `/etc/tgr/env`) watched for mtime/size changes so
+    /// rotated secrets are masked immediately without restarting tgr.
+    pub env_file: String,
     /// Estimated prompt tokens above which the local `target` is skipped and matched secrets are
     /// redacted immediately (when `on_unavailable = "redact"`). A local model takes too long to
     /// answer a very large prompt, so waiting only delays the cloud call. Zero disables it.
@@ -358,6 +367,9 @@ impl Default for Security {
             target: "local".into(),
             on_unavailable: SecurityFallback::Block,
             builtin_rules: true,
+            scan_system: true,
+            env_secrets: true,
+            env_file: String::new(),
             extra_patterns: Vec::new(),
             ignore_patterns: Vec::new(),
             skip_target_over_tokens: 0,

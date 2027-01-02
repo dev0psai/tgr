@@ -89,14 +89,41 @@ async fn main() {
         }
         return;
     }
-    // `tgr security-scan < requests.jsonl`: prints matched rule names only (never secret values)
-    // for offline false-positive calibration against real session histories.
+    // `tgr security-scan [--config tgr.toml] [--env-file /etc/tgr/env] < requests.jsonl`:
+    // prints matched rule names only (never secret values) for offline calibration.
     if std::env::args().nth(1).as_deref() == Some("security-scan") {
         use std::io::BufRead;
-        let scfg = config::Security {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let mut scfg = config::Security {
             enabled: true,
             ..config::Security::default()
         };
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--config" if i + 1 < args.len() => {
+                    match config::Config::load(&args[i + 1]) {
+                        Ok(c) => {
+                            scfg = c.security;
+                            scfg.enabled = true;
+                        }
+                        Err(e) => {
+                            eprintln!("tgr security-scan: {e}");
+                            std::process::exit(2);
+                        }
+                    }
+                    i += 2;
+                }
+                "--env-file" if i + 1 < args.len() => {
+                    scfg.env_file = args[i + 1].clone();
+                    i += 2;
+                }
+                other => {
+                    eprintln!("tgr security-scan: unknown arg {other:?} (expected --config or --env-file)");
+                    std::process::exit(2);
+                }
+            }
+        }
         let compiled = security::Compiled::from_config(&scfg);
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             match serde_json::from_str::<Value>(&line) {
