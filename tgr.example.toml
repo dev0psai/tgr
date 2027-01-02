@@ -95,6 +95,9 @@ host_guard_secs = 15
 # target = "local"
 # on_unavailable = "block"   # "block" (503) | "redact" (anonymise & fall back to cloud)
 # builtin_rules = true
+# Above this estimated prompt size, redact matched secrets at once and skip the
+# local target. A very large prompt can wait 20 s+ for local, then go to cloud anyway.
+# skip_target_over_tokens = 250000
 # extra_patterns = ["internal_id:CONFIDENTIAL-[0-9]{4}"]
 # ignore_patterns = ["AKIAIOSFODNN7EXAMPLE"]
 
@@ -190,6 +193,10 @@ local = "local"          # last step only, when every cloud candidate fails
   # [smart.hard_bonus]
   # flagship = 60
   # gemini-flash = -30
+  # Decision timeouts for these models when this alias walks them. They override the
+  # deployment's timeout_secs for this alias only, so auto can be more patient than a
+  # direct caller. Models not listed keep the deployment timeout.
+  # rung_timeouts = { claude-pro = 120, ag-carbon = 120 }
   # [smart.light_bonus]
   # flagship = -30
   # gemini-flash = 20

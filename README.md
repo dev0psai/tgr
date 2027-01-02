@@ -20,7 +20,7 @@ Clients talk to `tgr` using the standard OpenAI `/v1/chat/completions` API. `tgr
   - Local/private host health guard (`host_guard`) and deliberate GPU pause gate (`pause_metric` + `[pause_providers]`).
   - Built-in 30s runtime + mutex liveness watchdog that aborts on deadlock for systemd `Restart=always`.
   - Optional `/v1/search/brave-search` and `/v1/search/tavily-search` endpoints (with Brave rate pacing).
-- **Prometheus metrics & readiness:** `/metrics`, `/readyz`, `/healthz`, including `tgr_config_info{sha,routing_sha}` for drift detection across HA nodes, `tgr_tokens_total`, `tgr_responses_total`, `tgr_upstream_ttft_seconds`, `tgr_request_duration_seconds`, `tgr_smart_stick_total`, `tgr_smart_served_total`, `tgr_smart_tier_total`, and `tgr_smart_rank` (the live candidate order).
+- **Prometheus metrics & readiness:** `/metrics`, `/readyz`, `/healthz`, including `tgr_config_info{sha,routing_sha}` for drift detection across HA nodes, `tgr_tokens_total`, `tgr_responses_total`, `tgr_upstream_ttft_seconds`, `tgr_request_duration_seconds`, `tgr_smart_stick_total`, `tgr_smart_served_total`, `tgr_smart_tier_total`, and `tgr_smart_rank` (the live candidate order). `[[smart]].rung_timeouts` gives a model a decision timeout inside that smart alias only (it overrides the deployment `timeout_secs`); `[security].skip_target_over_tokens` redacts secrets and skips the local target once the prompt is too large for local to answer in time.
 
 ## Quick start
 

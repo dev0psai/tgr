@@ -41,6 +41,8 @@ class H(BaseHTTPRequestHandler):
         CALLS.append({"model": model, "auth": self.headers.get("authorization"), "stream": stream,
                       "max_tokens": req.get("max_tokens"), "images": n_images,
                       "messages": req.get("messages")})
+        if kind == "late":
+            time.sleep(2)  # no headers for 2 s, then a normal answer
         if kind == "flaky" and model not in FLAKY_SEEN:
             FLAKY_SEEN.add(model)
             self.close_connection = True

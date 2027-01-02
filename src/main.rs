@@ -469,47 +469,50 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                         .to_string();
                     let target = app.cfg.security.target.clone();
                     let joined = rules.join(",");
-                    log(&format!(
-                        "[security-reroute] model={orig_model} -> {target} rules=[{joined}] client={client}"
-                    ));
+                    let started = Instant::now();
                     let redact_fallback =
                         app.cfg.security.on_unavailable == config::SecurityFallback::Redact;
-                    let mut local_v = if redact_fallback {
-                        v.clone()
-                    } else {
-                        std::mem::take(&mut v)
-                    };
-                    if let Some(o) = local_v.as_object_mut() {
-                        o.insert("model".into(), Value::String(target.clone()));
-                    }
-                    // If the request carries images and the local security target is text-only,
-                    // replace images with a placeholder so the session still succeeds locally
-                    // instead of failing or leaking to cloud.
-                    if has_images(&local_v) && !smart::sees_images(&app.cfg, &target) {
-                        let (_, dropped, _) = rewrite::trim_images(
-                            &mut local_v,
-                            0,
-                            0,
-                            "[image omitted: security-routed to text-only local model]",
-                        );
-                        if dropped > 0 {
-                            log(&format!(
+                    let limit = app.cfg.security.skip_target_over_tokens;
+                    let skip_target = redact_fallback && limit > 0 && smart::est_tokens(&v) > limit;
+                    if !skip_target {
+                        log(&format!(
+                        "[security-reroute] model={orig_model} -> {target} rules=[{joined}] client={client}"
+                    ));
+                        let mut local_v = if redact_fallback {
+                            v.clone()
+                        } else {
+                            std::mem::take(&mut v)
+                        };
+                        if let Some(o) = local_v.as_object_mut() {
+                            o.insert("model".into(), Value::String(target.clone()));
+                        }
+                        // If the request carries images and the local security target is text-only,
+                        // replace images with a placeholder so the session still succeeds locally
+                        // instead of failing or leaking to cloud.
+                        if has_images(&local_v) && !smart::sees_images(&app.cfg, &target) {
+                            let (_, dropped, _) = rewrite::trim_images(
+                                &mut local_v,
+                                0,
+                                0,
+                                "[image omitted: security-routed to text-only local model]",
+                            );
+                            if dropped > 0 {
+                                log(&format!(
                                 "[security-reroute] stripped {dropped} image(s) for text-only target {target}"
                             ));
+                            }
                         }
-                    }
-                    // Try ONLY direct deployments of `security.target` (no cloud fallbacks).
-                    match native::serve_group_direct(
-                        &app,
-                        &target,
-                        &parts.headers,
-                        &path_q,
-                        &local_v,
-                        &client,
-                    )
-                    .await
-                    {
-                        Ok(mut resp) => {
+                        // Try ONLY direct deployments of `security.target` (no cloud fallbacks).
+                        if let Ok(mut resp) = native::serve_group_direct(
+                            &app,
+                            &target,
+                            &parts.headers,
+                            &path_q,
+                            &local_v,
+                            &client,
+                        )
+                        .await
+                        {
                             for r in &rules {
                                 app.metrics.add(
                                     "tgr_security_reroute_total",
@@ -522,65 +525,56 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                             }
                             return resp;
                         }
-                        Err(failed) => {
-                            let mut fell_back = false;
-                            if redact_fallback {
-                                let red = security::redact_request(
-                                    &app.cfg.security,
-                                    &app.security_rules,
-                                    &mut v,
+                    }
+                    // Skipped and unavailable local targets share one fail-closed redaction path.
+                    let reason = if skip_target {
+                        "over token limit"
+                    } else {
+                        "unavailable"
+                    };
+                    if redact_fallback {
+                        let red = security::redact_request(
+                            &app.cfg.security,
+                            &app.security_rules,
+                            &mut v,
+                        );
+                        let leftover =
+                            security::scan_request(&app.cfg.security, &app.security_rules, &v);
+                        if !red.is_empty() && leftover.is_empty() {
+                            let rjoined = red.join(",");
+                            for r in &red {
+                                app.metrics.add(
+                                    "tgr_security_reroute_total",
+                                    &format!("rule=\"{}\",outcome=\"redacted\"", obs::esc(r)),
+                                    1,
                                 );
-                                let leftover = security::scan_request(
-                                    &app.cfg.security,
-                                    &app.security_rules,
-                                    &v,
-                                );
-                                if !red.is_empty() && leftover.is_empty() {
-                                    let rjoined = red.join(",");
-                                    for r in &red {
-                                        app.metrics.add(
-                                            "tgr_security_reroute_total",
-                                            &format!(
-                                                "rule=\"{}\",outcome=\"redacted\"",
-                                                obs::esc(r)
-                                            ),
-                                            1,
-                                        );
-                                    }
-                                    log(&format!(
-                                        "[security-redacted] model={orig_model} -> cloud (local {target} unavailable) rules=[{rjoined}] client={client}"
-                                    ));
-                                    security_redacted = Some(rjoined);
-                                    fell_back = true;
-                                }
                             }
-                            if !fell_back {
-                                for r in &rules {
-                                    app.metrics.add(
-                                        "tgr_security_reroute_total",
-                                        &format!("rule=\"{}\",outcome=\"blocked\"", obs::esc(r)),
-                                        1,
-                                    );
-                                }
-                                obs::record_response(&app.metrics, &target, 503, &client);
-                                obs::record_duration(
-                                    &app.metrics,
-                                    &target,
-                                    failed.started,
-                                    &client,
-                                );
-                                let mut resp = err_response(
+                            log(&format!(
+                                        "[security-redacted] model={orig_model} -> cloud (local {target} {reason}) rules=[{rjoined}] client={client}"
+                                    ));
+                            security_redacted = Some(rjoined);
+                        }
+                    }
+                    if security_redacted.is_none() {
+                        for r in &rules {
+                            app.metrics.add(
+                                "tgr_security_reroute_total",
+                                &format!("rule=\"{}\",outcome=\"blocked\"", obs::esc(r)),
+                                1,
+                            );
+                        }
+                        obs::record_response(&app.metrics, &target, 503, &client);
+                        obs::record_duration(&app.metrics, &target, started, &client);
+                        let mut resp = err_response(
                                     StatusCode::SERVICE_UNAVAILABLE,
                                     &format!(
-                                        "tgr: security policy blocked cloud routing (detected {joined}); local target {target} unavailable"
+                                        "tgr: security policy blocked cloud routing (detected {joined}); local target {target} {reason}"
                                     ),
                                 );
-                                if let Ok(hv) = HeaderValue::from_str(&joined) {
-                                    resp.headers_mut().insert("x-tgr-security-reroute", hv);
-                                }
-                                return resp;
-                            }
+                        if let Ok(hv) = HeaderValue::from_str(&joined) {
+                            resp.headers_mut().insert("x-tgr-security-reroute", hv);
                         }
+                        return resp;
                     }
                 }
             }
@@ -631,7 +625,13 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                     ),
                 )
             } else {
-                pass_through(&app, parts.method, &path_q, &parts.headers, body).await
+                // A gateway fallback must never receive the original unredacted bytes.
+                let payload = if security_redacted.is_some() {
+                    Bytes::from(v.to_string())
+                } else {
+                    body
+                };
+                pass_through(&app, parts.method, &path_q, &parts.headers, payload).await
             };
             if let Some(ref red) = security_redacted {
                 if let Ok(hv) = HeaderValue::from_str(red) {
@@ -1134,7 +1134,7 @@ async fn serve_smart(
             .collect(),
         judge: None,
     };
-    let mut resp = walk_ladder(app, &ladder, headers, path_q, req, client).await;
+    let mut resp = walk_ladder(app, &ladder, headers, path_q, req, client, Some(sm)).await;
     // remember who served this conversation (a fallback that served replaces the old model)
     if let (Some(k), true) = (key, resp.status().is_success()) {
         if let Some(rung) = resp
@@ -1857,6 +1857,7 @@ async fn walk(
         path_q,
         req,
         client,
+        None,
     )
     .await
 }
@@ -1868,6 +1869,7 @@ async fn walk_ladder(
     path_q: &str,
     req: Value,
     client: &str,
+    smart: Option<&config::Smart>,
 ) -> Response {
     let t0 = Instant::now();
     app.metrics.request(&ladder.alias);
@@ -1892,8 +1894,10 @@ async fn walk_ladder(
         let rung = &ladder.rungs[ri];
         let budget = Duration::from_secs(rung.timeout_secs.unwrap_or(app.cfg.rung_timeout_secs));
         for target in rung_targets(app, &rung.model, headers, path_q, &req) {
-            // a deployment with its own timeout (LiteLLM `timeout`) caps the rung budget
-            let b = if target.timeout_secs > 0 {
+            // Only explicitly configured smart rungs override the deployment cap.
+            let b = if let Some(&secs) = smart.and_then(|s| s.rung_timeouts.get(&rung.model)) {
+                Duration::from_secs(secs)
+            } else if target.timeout_secs > 0 {
                 Duration::from_secs(target.timeout_secs.min(budget.as_secs()).max(1))
             } else {
                 budget

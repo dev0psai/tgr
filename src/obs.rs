@@ -516,7 +516,7 @@ pub fn routing_fingerprint(cfg: &Config) -> String {
     // appended only when configured, so configs without them keep their old fingerprint
     for sm in &cfg.smart {
         s.push_str(&format!(
-            "smart {} {:?} local={} order={} low={} win={:?} stick={} reserve={:?} bonus={:?}\n",
+            "smart {} {:?} local={} order={} low={} win={:?} stick={} reserve={:?} bonus={:?} hard={:?} light={:?} rung_timeouts={:?}\n",
             sm.alias,
             sm.candidates,
             sm.local,
@@ -528,7 +528,10 @@ pub fn routing_fingerprint(cfg: &Config) -> String {
                 .iter()
                 .map(|r| format!("{}:{}", r.model, r.pct))
                 .collect::<Vec<_>>(),
-            sm.bonus
+            sm.bonus,
+            sm.hard_bonus,
+            sm.light_bonus,
+            sm.rung_timeouts
         ));
     }
     if !cfg.pause_providers.is_empty() {
@@ -536,11 +539,12 @@ pub fn routing_fingerprint(cfg: &Config) -> String {
     }
     if cfg.security.enabled {
         s.push_str(&format!(
-            "security target={} builtin={} extra={:?} ignore={:?}\n",
+            "security target={} builtin={} extra={:?} ignore={:?} skip_over={}\n",
             cfg.security.target,
             cfg.security.builtin_rules,
             cfg.security.extra_patterns,
-            cfg.security.ignore_patterns
+            cfg.security.ignore_patterns,
+            cfg.security.skip_target_over_tokens
         ));
     }
     let mut aliases: Vec<String> = cfg

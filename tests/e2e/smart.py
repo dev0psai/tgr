@@ -39,6 +39,7 @@ enabled = true
 target = "local-sec"
 extra_patterns = ["secret_tag:SECRET-PROJ-[0-9]{{4}}"]
 ignore_patterns = ["AKIAIOSFODNN7IGNORED"]
+skip_target_over_tokens = 150
 
 [[provider]]
 name = "provider-a"
@@ -103,6 +104,12 @@ fallbacks = ["glm"]
   [[group.deployment]]
   provider = "local-b"
   model = "slow-hs"
+[[group]]
+name = "slow"
+  [[group.deployment]]
+  provider = "provider-c"
+  model = "late-mm"
+  timeout_secs = 1
 
 [[smart]]
 alias = "auto"
@@ -145,6 +152,19 @@ candidates = ["claude", "glm", "mm"]
   [smart.hard_bonus]
   claude = 70
   glm = -50
+
+[[smart]]
+alias = "auto-slow"
+local = "local"
+windows = ["5h", "7d"]
+candidates = ["slow"]
+  rung_timeouts = {{ slow = 5 }}
+
+[[smart]]
+alias = "auto-slow-capped"
+local = "local"
+windows = ["5h", "7d"]
+candidates = ["slow"]
 """
 
 STATE = {"quota": {}, "paused": {}}
@@ -425,6 +445,29 @@ try:
         and "[security-redacted]" in log_red,
         lambda: (r_red["status"], r_red["hdr"], rc_red, sent_json[:250]),
     )
+    # --- skip_target_over_tokens (redact mode, local is UP): big -> straight to cloud, small -> local ---
+    STATE["paused"] = {}
+    STATE["quota"] = {}
+    restart()
+    raw_calls()
+    big = "x " * 200 + "\n-----BEGIN PRIVATE KEY-----\nMIIEpAIBAAKCAQEAsecretstuff"
+    r_big = chat("auto", big)
+    raw = raw_calls()
+    models = [c["model"] for c in raw]
+    sent_big = json.dumps([c.get("messages") for c in raw])
+    check("security: over the token limit -> redacted, local never called, cloud serves",
+          r_big["status"] == 200 and models == ["answer-claude"] and "<REDACTED:private_key#1>" in sent_big
+          and "secretstuff" not in sent_big and r_big["hdr"].get("x-tgr-security-redacted") == "private_key",
+          lambda: (r_big["status"], r_big["hdr"], models))
+    r_small = chat("auto", big.replace("x " * 200, ""))
+    c_small = calls()
+    check("security: under the token limit -> local still serves", r_small["status"] == 200 and c_small == ["answer-local"], lambda: (r_small["status"], c_small))
+    # --- smart rung_timeouts: answers after 2 s; deployment timeout 1 s ---
+    r_slow = chat("auto-slow", "slow but patient")
+    check("rung_timeouts overrides the deployment timeout", r_slow["status"] == 200 and r_slow["hdr"].get("x-tgr-rung") == "slow", lambda: (r_slow["status"], r_slow["hdr"]))
+    r_cap = chat("auto-slow-capped", "slow and capped")
+    check("control: without rung_timeouts the deployment timeout still cuts it off", r_cap["status"] == 200 and r_cap["hdr"].get("x-tgr-rung") == "local", lambda: (r_cap["status"], r_cap["hdr"]))
+    calls()
     # Short planning ask with tools -> Hard directly (claude 40+70=110 > mm 90 > glm 85-50=35).
     # The same ask without the keyword is Normal and goes to mm (90 > glm 85 > claude 40+10=50).
     STATE["quota"] = {"claude": {"5h": 40, "7d": 40}, "zai": {"5h": 85, "7d": 85}, "minimax": {"5h": 90, "7d": 90}}

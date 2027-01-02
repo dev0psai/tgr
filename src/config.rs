@@ -145,6 +145,10 @@ pub struct Smart {
     /// thinking, <30k tokens, no images/tools).
     #[serde(default)]
     pub light_bonus: std::collections::BTreeMap<String, f64>,
+    /// Decision timeout for these models when this smart alias walks them, overriding the
+    /// deployment's own `timeout_secs` and the global `rung_timeout_secs`.
+    #[serde(default)]
+    pub rung_timeouts: std::collections::BTreeMap<String, u64>,
     /// If true, a sticky conversation pinned on a fast/light model (`hard_bonus < 0`) upgrades
     /// to the top healthy model when a `Hard` request arrives.
     #[serde(default)]
@@ -323,6 +327,11 @@ pub struct Security {
     pub on_unavailable: SecurityFallback,
     /// Enable the built-in credential detectors (private keys, cloud/API tokens, JWTs, URL creds).
     pub builtin_rules: bool,
+    /// Estimated prompt tokens above which the local `target` is skipped and matched secrets are
+    /// redacted immediately (when `on_unavailable = "redact"`). A local model takes too long to
+    /// answer a very large prompt, so waiting only delays the cloud call. Zero disables it.
+    #[serde(default)]
+    pub skip_target_over_tokens: u64,
     /// Additional regexes (`"regex"` or `"rule_name:regex"`).
     pub extra_patterns: Vec<String>,
     /// Regexes masked out before scanning (e.g. known safe test fixtures).
@@ -338,6 +347,7 @@ impl Default for Security {
             builtin_rules: true,
             extra_patterns: Vec::new(),
             ignore_patterns: Vec::new(),
+            skip_target_over_tokens: 0,
         }
     }
 }
@@ -472,10 +482,10 @@ impl Config {
                     sm.alias, sm.order
                 ));
             }
-            for m in sm.bonus.keys() {
+            for m in sm.rung_timeouts.keys().chain(sm.bonus.keys()) {
                 if !sm.candidates.iter().any(|c| c == m) {
                     return Err(format!(
-                        "{path}: smart {}: bonus for unknown candidate {m}",
+                        "{path}: smart {}: timeout/bonus for unknown candidate {m}",
                         sm.alias
                     ));
                 }
