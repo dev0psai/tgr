@@ -895,6 +895,7 @@ async fn parked(app: &App, model: &str) -> bool {
 /// Park after a 429, labelling concurrency limits (Z.ai 1302) separately from quota.
 pub fn park_after_429(app: &App, model: &str, why: &str) {
     let secs = park_secs(&app.cfg, why);
+    obs::record_429(&app.metrics, model, why, secs);
     let concurrency = regex::Regex::new(r#"(?i)"code"\s*:\s*"?1302\b"#)
         .unwrap()
         .is_match(why);
@@ -2223,7 +2224,7 @@ async fn attempt(
             return Outcome::Next(format!(
                 "http-{} {}",
                 status.as_u16(),
-                text.chars().take(120).collect::<String>()
+                text.chars().take(200).collect::<String>()
             ));
         }
         // Auth, bad request, context too long: another rung would fail the same way.

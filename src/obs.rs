@@ -6,6 +6,8 @@
 //!   tgr_responses_total{alias,status}                      what the CLIENT received
 //!   tgr_upstream_requests_total{provider,model,status}     every upstream attempt that got a status
 //!   tgr_upstream_errors_total{provider,model,status,class} 429|auth|5xx|timeout|conn|context|midstream|refusal|bad_request|empty|other
+//!   tgr_429_total{provider,model,reason}                    upstream 429s (daily_cap|rate_limit|concurrency|other)
+//!   tgr_429_until_seconds{provider,model}                   epoch when the 429's stated reset ends
 //! Gauges (rendered from live state):
 //!   tgr_park_active{provider,model}, tgr_park_until_seconds{provider,model,reason}
 //!   tgr_provider_spent{provider}, tgr_host_unreachable{hostport}
@@ -263,6 +265,48 @@ pub fn record_upstream_error(m: &Metrics, label: &str, why: &str) {
             esc(&md)
         ),
         1,
+    );
+}
+
+/// Classify a 429 body for `tgr_429_total{reason}`: daily-cap quotas (Google FreeTier
+/// `GenerateRequestsPerDayPerProjectPerModel-FreeTier`), concurrency limits (Z.ai 1302),
+/// rate limits, or other.
+pub fn reason_429(why: &str) -> &'static str {
+    let lower = why.to_ascii_lowercase();
+    if lower.contains("perday") || lower.contains("per day") || lower.contains("daily") {
+        "daily_cap"
+    } else if lower.contains("\"code\": 1302") || lower.contains("\"code\":\"1302\"") {
+        "concurrency"
+    } else if lower.contains("rate") || lower.contains("retry") || lower.contains("limit") {
+        "rate_limit"
+    } else {
+        "other"
+    }
+}
+
+/// Record a 429: `tgr_429_total{provider,model,reason}` and `tgr_429_until_seconds{provider,model}`
+/// (epoch when the stated reset ends), so exporters can detect daily caps / rate limits
+/// without parsing tgr.log.
+pub fn record_429(m: &Metrics, label: &str, why: &str, secs: u64) {
+    let (p, md) = split_label(label);
+    m.add(
+        "tgr_429_total",
+        &format!(
+            "provider=\"{}\",model=\"{}\",reason=\"{}\"",
+            esc(&p),
+            esc(&md),
+            reason_429(why)
+        ),
+        1,
+    );
+    m.add(
+        "tgr_429_until_seconds",
+        &format!(
+            "provider=\"{}\",model=\"{}\"",
+            esc(&p),
+            esc(&md)
+        ),
+        now_epoch() + secs,
     );
 }
 
