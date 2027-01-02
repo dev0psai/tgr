@@ -1932,6 +1932,7 @@ async fn walk_ladder(
         tried.clear();
         let mut connect_errors = 0usize;
         let mut attempted = 0usize;
+        let mut timeouts: HashMap<String, u32> = HashMap::new();
         for (si, step) in steps.iter().enumerate() {
             let rung = &step.rung;
             let target = &step.target;
@@ -1945,6 +1946,20 @@ async fn walk_ladder(
                     ladder.alias, target.label
                 ));
                 tried.push(format!("{rung}:parked"));
+                continue;
+            }
+            // A provider that timed out often enough in this request is stuck: do not wait a
+            // full timeout for each of its other models too.
+            let provider = obs::split_label(&target.label).0;
+            let limit = smart.and_then(|s| s.skip_provider_after_timeouts.get(&provider));
+            if !last && limit.is_some_and(|n| timeouts.get(&provider).unwrap_or(&0) >= n) {
+                app.metrics
+                    .rung(&ladder.alias, rung, "skipped_provider_timeouts");
+                log(&format!(
+                    "alias={} rung={rung} target={} skipped: {provider} timed out {} times in this request",
+                    ladder.alias, target.label, timeouts[&provider]
+                ));
+                tried.push(format!("{rung}:provider-timeouts"));
                 continue;
             }
             // Concurrency cap (max_parallel): a full target is busy, not failed. Skip it
@@ -2053,6 +2068,9 @@ async fn walk_ladder(
                     }
                     if why.starts_with("connect-error") {
                         connect_errors += 1;
+                    }
+                    if why.starts_with("rung-timeout") {
+                        *timeouts.entry(provider).or_default() += 1;
                     }
                     if why.starts_with("http-429") {
                         park_after_429(app, &target.park_key, &why);

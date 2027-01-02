@@ -7,7 +7,7 @@
 //!  2. Fit: a model whose context window cannot hold the request, or that cannot see its
 //!     images, is left out.
 //!  3. Quota (ai-quota exporter, `ai_quota_remaining_percent`): healthy candidates keep the
-//!     preference order; low ones (< `low_pct`, or a window at 0 now) move behind, most quota
+//!     preference order; low ones (emptiest window < `low_pct`) move behind, most quota
 //!     first; reserved ones (below their `pct`) after that; spent for the week last.
 //!  4. Stickiness: a conversation stays on the model that served it (provider prompt cache, no
 //!     re-prefill) until that model can no longer take it (fit) or its quota turns low/spent.
@@ -29,27 +29,23 @@ pub struct Quota {
     pub windows: HashMap<String, f64>,
 }
 
-/// How much of a provider is left (0 = spent for the week, 100 = full). `order` lists the
-/// window labels shortest first. None without quota data.
+/// How much of a provider is left: its emptiest window (0 = spent, 100 = full). The emptiest
+/// window is the one that refuses first, so a full week must not hide a nearly empty 5h window.
+/// `order` lists the window labels that count. None without quota data.
 pub fn health(q: &Quota, order: &[String]) -> Option<f64> {
-    let mut longest: Option<f64> = None;
-    let mut worst_short: Option<f64> = None;
-    for w in order {
-        let Some(pct) = q.windows.get(w) else {
-            continue;
-        };
-        // later windows are the longer ones: the previous "longest" becomes a short one
-        if let Some(prev) = longest {
-            worst_short = Some(worst_short.map_or(prev, |s| s.min(prev)));
-        }
-        longest = Some(*pct);
-    }
-    let long = longest?;
-    if long <= 0.5 {
-        return Some(0.0);
-    }
-    let short = worst_short.unwrap_or(long);
-    Some((long * 0.6 + short * 0.4).min(100.0))
+    order
+        .iter()
+        .filter_map(|w| q.windows.get(w).copied())
+        .reduce(f64::min)
+}
+
+/// The longest window is used up: waiting for a short reset does not help.
+fn long_window_spent(q: &Quota, order: &[String]) -> bool {
+    order
+        .iter()
+        .rev()
+        .find_map(|w| q.windows.get(w))
+        .is_some_and(|p| *p <= 0.5)
 }
 
 /// A window at 0 right now: the provider refuses until that window resets, however much the
@@ -299,13 +295,17 @@ pub fn bucket(cfg: &Config, smart: &Smart, m: &str, quotas: &HashMap<String, Quo
     let Some(h) = model_health(cfg, smart, m, quotas) else {
         return 0;
     };
-    if h <= 0.0 {
+    let ps = providers_of(cfg, m);
+    if ps
+        .iter()
+        .filter_map(|p| quotas.get(p))
+        .all(|q| long_window_spent(q, &smart.windows))
+    {
         return 3;
     }
     if smart.reserve.iter().any(|r| r.model == m && h <= r.pct) {
         return 2;
     }
-    let ps = providers_of(cfg, m);
     let blocked = !ps.is_empty() && ps.iter().all(|p| quotas.get(p).is_some_and(blocked_now));
     if h < smart.low_pct || blocked {
         1
@@ -348,7 +348,9 @@ pub fn stick_for_tier(
     if !plan.iter().any(|m| m == model) {
         return Stick::Move("unusable");
     }
-    if bucket(cfg, smart, model, quotas) > 0 {
+    // A running conversation may use its provider down to `stick_low_pct`; `low_pct` and the
+    // reserve only keep NEW conversations away.
+    if model_health(cfg, smart, model, quotas).is_some_and(|h| h < smart.stick_low_pct) {
         return Stick::Move("quota");
     }
     if smart.stick_upgrade && tier == Tier::Hard && !smart.hard_bonus.is_empty() {
@@ -584,10 +586,10 @@ mod tests {
     #[test]
     fn health_spent_for_the_week_is_zero_short_window_only_ranks_low() {
         let w: Vec<String> = ["5h", "24h", "7d"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(
-            health(&q(&[("5h", 0.0), ("7d", 88.0)]), &w),
-            Some(88.0 * 0.6)
-        );
+        assert_eq!(health(&q(&[("5h", 0.0), ("7d", 88.0)]), &w), Some(0.0));
+        // the emptiest window decides, whichever it is
+        assert_eq!(health(&q(&[("5h", 21.0), ("7d", 72.0)]), &w), Some(21.0));
+        assert_eq!(health(&q(&[("5h", 96.0), ("7d", 22.0)]), &w), Some(22.0));
         assert_eq!(health(&q(&[("5h", 0.0), ("7d", 0.0)]), &w), Some(0.0));
         assert_eq!(health(&q(&[("7d", 50.0)]), &w), Some(50.0));
         assert_eq!(health(&q(&[]), &w), None);
@@ -759,10 +761,17 @@ mod tests {
                 s,
                 "claude",
                 &all,
-                &quotas(&[("claude", &[("5h", 5.0), ("7d", 8.0)])])
+                &quotas(&[("claude", &[("5h", 4.0), ("7d", 80.0)])])
             ),
             Stick::Move("quota")
         );
+        // low for NEW conversations (< 20%), but a running one stays until 5%
+        let low = quotas(&[
+            ("claude", &[("5h", 96.0), ("7d", 8.0)]),
+            ("zai", &[("5h", 50.0), ("7d", 50.0)]),
+        ]);
+        assert_eq!(plan(&c, s, false, 1_000, &low)[0], "glm");
+        assert_eq!(stick(&c, s, "claude", &all, &low), Stick::Stay);
         // healthy again: stays
         assert_eq!(
             stick(

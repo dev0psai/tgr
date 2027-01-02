@@ -122,6 +122,15 @@ pub struct Smart {
     /// behind the healthy ones.
     #[serde(default = "twenty")]
     pub low_pct: f64,
+    /// A running conversation keeps its model until the provider's emptiest window falls below
+    /// this share (percent). Lower than `low_pct`, so a switch (cold prompt cache) is rare.
+    #[serde(default = "five")]
+    pub stick_low_pct: f64,
+    /// Provider name -> timeouts. After this many decision timeouts of a provider within one
+    /// request, its remaining models are skipped (a stuck provider would cost a full timeout
+    /// per model). Providers not listed are never skipped.
+    #[serde(default)]
+    pub skip_provider_after_timeouts: std::collections::BTreeMap<String, u32>,
     /// ai-quota window labels, shortest first.
     #[serde(default = "quota_windows")]
     pub windows: Vec<String>,
@@ -157,6 +166,10 @@ pub struct Smart {
 
 fn twenty() -> f64 {
     20.0
+}
+
+fn five() -> f64 {
+    5.0
 }
 
 fn quota_windows() -> Vec<String> {
@@ -486,6 +499,14 @@ impl Config {
                 if !sm.candidates.iter().any(|c| c == m) {
                     return Err(format!(
                         "{path}: smart {}: timeout/bonus for unknown candidate {m}",
+                        sm.alias
+                    ));
+                }
+            }
+            for (p, n) in &sm.skip_provider_after_timeouts {
+                if *n == 0 || !cfg.provider.iter().any(|x| &x.name == p) {
+                    return Err(format!(
+                        "{path}: smart {}: skip_provider_after_timeouts needs a configured provider and a count above 0, got {p} = {n}",
                         sm.alias
                     ));
                 }

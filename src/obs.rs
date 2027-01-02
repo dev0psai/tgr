@@ -516,7 +516,7 @@ pub fn routing_fingerprint(cfg: &Config) -> String {
     // appended only when configured, so configs without them keep their old fingerprint
     for sm in &cfg.smart {
         s.push_str(&format!(
-            "smart {} {:?} local={} order={} low={} win={:?} stick={} reserve={:?} bonus={:?} hard={:?} light={:?} rung_timeouts={:?}\n",
+            "smart {} {:?} local={} order={} low={} win={:?} stick={} reserve={:?} bonus={:?} hard={:?} light={:?} rung_timeouts={:?} stick_low={} skip_after={:?}\n",
             sm.alias,
             sm.candidates,
             sm.local,
@@ -531,7 +531,9 @@ pub fn routing_fingerprint(cfg: &Config) -> String {
             sm.bonus,
             sm.hard_bonus,
             sm.light_bonus,
-            sm.rung_timeouts
+            sm.rung_timeouts,
+            sm.stick_low_pct,
+            sm.skip_provider_after_timeouts
         ));
     }
     if !cfg.pause_providers.is_empty() {

@@ -197,6 +197,11 @@ local = "local"          # last step only, when every cloud candidate fails
   # deployment's timeout_secs for this alias only, so auto can be more patient than a
   # direct caller. Models not listed keep the deployment timeout.
   # rung_timeouts = { claude-pro = 120, ag-carbon = 120 }
+  # Quota is judged by a provider's emptiest window. New conversations avoid a provider below
+  # low_pct; a running one stays until stick_low_pct (default 5).
+  # stick_low_pct = 5
+  # After N decision timeouts of a provider in one request, skip its other models.
+  # skip_provider_after_timeouts = { claude-proxy = 2 }
   # [smart.light_bonus]
   # flagship = -30
   # gemini-flash = 20

@@ -111,6 +111,25 @@ name = "slow"
   model = "late-mm"
   timeout_secs = 1
 
+[[group]]
+name = "late1"
+  [[group.deployment]]
+  provider = "provider-c"
+  model = "late-1"
+  timeout_secs = 1
+[[group]]
+name = "late2"
+  [[group.deployment]]
+  provider = "provider-c"
+  model = "late-2"
+  timeout_secs = 1
+[[group]]
+name = "late3"
+  [[group.deployment]]
+  provider = "provider-c"
+  model = "late-3"
+  timeout_secs = 1
+
 [[smart]]
 alias = "auto"
 local = "local"
@@ -159,6 +178,19 @@ local = "local"
 windows = ["5h", "7d"]
 candidates = ["slow"]
   rung_timeouts = {{ slow = 5 }}
+
+[[smart]]
+alias = "auto-stuck"
+local = "local"
+windows = ["5h", "7d"]
+candidates = ["late1", "late2", "late3", "glm"]
+skip_provider_after_timeouts = {{ provider-c = 2 }}
+
+[[smart]]
+alias = "auto-stuck-control"
+local = "local"
+windows = ["5h", "7d"]
+candidates = ["late1", "late2", "late3", "glm"]
 
 [[smart]]
 alias = "auto-slow-capped"
@@ -467,6 +499,32 @@ try:
     check("rung_timeouts overrides the deployment timeout", r_slow["status"] == 200 and r_slow["hdr"].get("x-tgr-rung") == "slow", lambda: (r_slow["status"], r_slow["hdr"]))
     r_cap = chat("auto-slow-capped", "slow and capped")
     check("control: without rung_timeouts the deployment timeout still cuts it off", r_cap["status"] == 200 and r_cap["hdr"].get("x-tgr-rung") == "local", lambda: (r_cap["status"], r_cap["hdr"]))
+    calls()
+    # --- a provider that timed out twice in one request: its third model is not tried ---
+    calls()
+    r_st = chat("auto-stuck", "stuck provider")
+    c_st = calls()
+    check("two timeouts of a provider -> its other models are skipped, next provider serves",
+          r_st["hdr"].get("x-tgr-rung") == "glm" and c_st == ["late-1", "late-2", "answer-glm"]
+          and "late3:provider-timeouts" in r_st["hdr"].get("x-tgr-skipped", ""), lambda: (r_st["hdr"], c_st))
+    r_sc = chat("auto-stuck-control", "stuck provider, no limit")
+    c_sc = calls()
+    check("control: without the limit all three are tried", r_sc["hdr"].get("x-tgr-rung") == "glm" and c_sc == ["late-1", "late-2", "late-3", "answer-glm"], lambda: (r_sc["hdr"], c_sc))
+    # --- emptiest window decides: new conversations avoid < 20%, a running one stays until 5% ---
+    STATE["quota"] = {"claude": {"5h": 90, "7d": 90}, "zai": {"5h": 50, "7d": 50}, "minimax": {"5h": 40, "7d": 40}}
+    restart()
+    low_conv = [{"role": "user", "content": "emptiest window conv"}]
+    r_l0 = chat("auto", msgs=low_conv)
+    STATE["quota"]["claude"] = {"5h": 12, "7d": 90}
+    restart()
+    r_l1 = chat("auto", msgs=low_conv)
+    r_l2 = chat("auto", "another new one, claude 5h at 12")
+    STATE["quota"]["claude"] = {"5h": 4, "7d": 90}
+    restart()
+    r_l3 = chat("auto", msgs=low_conv)
+    got = [(r["hdr"].get("x-tgr-rung"), r["hdr"].get("x-tgr-smart-stick")) for r in (r_l0, r_l1, r_l2, r_l3)]
+    check("quota rule: running conv stays at 12%, new one avoids it, running one leaves at 4%",
+          got == [("claude", "new"), ("claude", "stay"), ("glm", "new"), ("glm", "move_quota")], lambda: got)
     calls()
     # Short planning ask with tools -> Hard directly (claude 40+70=110 > mm 90 > glm 85-50=35).
     # The same ask without the keyword is Normal and goes to mm (90 > glm 85 > claude 40+10=50).
