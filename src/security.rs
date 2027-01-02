@@ -78,6 +78,14 @@ fn accept_api_key(caps: &regex::Captures<'_>) -> bool {
             return false;
         }
     }
+    if let Some(body) = s.strip_prefix("AQ.") {
+        let has_digit = body.bytes().any(|b| b.is_ascii_digit());
+        let has_lower = body.bytes().any(|b| b.is_ascii_lowercase());
+        let has_upper = body.bytes().any(|b| b.is_ascii_uppercase());
+        if !(has_digit && has_lower && has_upper) {
+            return false;
+        }
+    }
     true
 }
 
@@ -137,6 +145,43 @@ fn accept_bearer(caps: &regex::Captures<'_>) -> bool {
     accept_mixed_secret(val)
 }
 
+/// Strict filter for generic JSON `"key": "<value>"` fields so random vendor API keys are caught
+/// without false-positiving on hashes, UUIDs, camelCase identifiers, paths, or URLs.
+fn accept_generic_key(caps: &regex::Captures<'_>) -> bool {
+    let Some(val) = caps.get(1).map(|m| m.as_str()) else {
+        return false;
+    };
+    if val.len() < 32 || !accept_mixed_secret(val) {
+        return false;
+    }
+    let mut digits = 0usize;
+    let mut lowers = 0usize;
+    let mut uppers = 0usize;
+    let mut has_non_hex = false;
+    let mut seen = [false; 128];
+    let mut unique = 0usize;
+    for b in val.bytes() {
+        if b.is_ascii_digit() {
+            digits += 1;
+        } else if b.is_ascii_lowercase() {
+            lowers += 1;
+            if b > b'f' {
+                has_non_hex = true;
+            }
+        } else if b.is_ascii_uppercase() {
+            uppers += 1;
+            if b > b'F' {
+                has_non_hex = true;
+            }
+        }
+        if (b as usize) < 128 && !seen[b as usize] {
+            seen[b as usize] = true;
+            unique += 1;
+        }
+    }
+    digits >= 2 && lowers >= 3 && uppers >= 3 && has_non_hex && unique >= 16
+}
+
 fn builtin_rules() -> &'static [BuiltinRule] {
     static RULES: OnceLock<Vec<BuiltinRule>> = OnceLock::new();
     RULES.get_or_init(|| {
@@ -173,7 +218,7 @@ fn builtin_rules() -> &'static [BuiltinRule] {
             BuiltinRule {
                 name: "api_key",
                 re: Regex::new(
-                    r"\b(?:sk-(?:proj-|ant-|live-|tgr-[a-z0-9-]+-)?[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{20,}|ctx7sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}\b|xox[baprs]-[0-9A-Za-z-]{12,}|tskey-(?:auth|api|client)-[A-Za-z0-9_-]{16,}|hvs\.[A-Za-z0-9_-]{20,}|tvly-[A-Za-z0-9_-]{20,}|BSA[A-Za-z0-9_-]{24,})",
+                    r"\b(?:sk-(?:proj-|ant-|live-|tgr-[a-z0-9-]+-)?[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{20,}|ctx7sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|AQ\.[A-Za-z0-9_-]{35,}|xox[baprs]-[0-9A-Za-z-]{12,}|tskey-(?:auth|api|client)-[A-Za-z0-9_-]{16,}|hvs\.[A-Za-z0-9_-]{20,}|tvly-[A-Za-z0-9_-]{20,}|BSA[A-Za-z0-9_-]{24,})",
                 )
                 .unwrap(),
                 accept: accept_api_key,
@@ -207,10 +252,15 @@ fn builtin_rules() -> &'static [BuiltinRule] {
             BuiltinRule {
                 name: "secret_assignment",
                 re: Regex::new(
-                    r#"(?i)(?:\b|_)(?:api_key|api_secret|secret_key|private_key|access_token|refresh_token|client_secret|master_key|db_password|database_password|redis_password|auth_token|signing_key|bot_token|webhook_secret|oauth_token)["']?\s*[:=]\s*["']?([A-Za-z0-9/+_.-]{20,})["']?"#,
+                    r#"(?i)(?:\b|_)(?:api_?key|api_?secret|secret_?key|private_?key|access_?token|refresh_?token|client_?secret|master_?key|(?:db|database|redis)_?password|auth_?token|signing_?key|bot_?token|webhook_?secret|oauth_?token)["']?\s*[:=]\s*["']?([A-Za-z0-9/+_.-]{20,})["']?"#,
                 )
                 .unwrap(),
                 accept: accept_assignment,
+            },
+            BuiltinRule {
+                name: "secret_assignment",
+                re: Regex::new(r#"["']key["']\s*:\s*["']([A-Za-z0-9/+_.-]{32,})["']"#).unwrap(),
+                accept: accept_generic_key,
             },
         ]
     })
@@ -791,7 +841,7 @@ mod tests {
         let c = cfg();
         let req = json!({"messages": [
             {"role": "system", "content": "Follow instructions. Never print real keys; example placeholder sk-ant-api03-example1234567890abcdef12345"},
-            {"role": "user", "content": format!("Check commit 2eb3362a792ca329ffc18c8eab3984aea8d623a9, sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855, uuid 550e8400-e29b-41d4-a716-446655440000, CSS class {slug}, division 1//0 and explain api_key = os.environ/LITELLM_MASTER_KEY and api_key: os.environ/GEMINI_25_API_KEY", slug = concat!("sk-", "loading-skeleton-container"))},
+            {"role": "user", "content": format!("Check commit 2eb3362a792ca329ffc18c8eab3984aea8d623a9, sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855, uuid 550e8400-e29b-41d4-a716-446655440000, CSS class {slug}, division 1//0 and explain api_key = os.environ/LITELLM_MASTER_KEY and api_key: os.environ/GEMINI_25_API_KEY. Also: generic key field with \"key\": \"2eb3362a792ca329ffc18c8eab3984aea8d623a9\" and \"key\": \"550e8400-e29b-41d4-a716-446655440000\" and \"key\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\" and \"key\": \"myVariableNameForSomeConfigOption\"", slug = concat!("sk-", "loading-skeleton-container"))},
             {"role": "assistant", "content": "Sure, also see postgres://user:password@localhost:5432/app and api_key = \"YOUR_API_KEY_HERE_12345678\" and LITELLM_MINIMAX_BASE_URL=https://api.minimax.io/v1"},
             {"role": "tool", "tool_call_id": "t1", "content": "-----BEGIN PRIVATE KEY-----\n1 key imported.\napi_key = /etc/tgr/secret_file_path_here\nmaster_key = ALL_CAPS_ENV_VAR_NAME_123\nGLM_API_KEY=ALL_CAPS_PLACEHOLDER_99999\nAWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\nAuthorization: Bearer YOUR_TOKEN_HERE_12345\nAuthorization: Bearer ALL_CAPS_ENV_NAME_HERE_1"}
         ]});
@@ -887,6 +937,30 @@ mod tests {
                 &json!({"messages": [{"role": "user", "content": concat!("eyJ", "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.", "eyJzdWIiOiIxMjM0NTY3ODkwIn0.", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")}]})
             ),
             vec!["jwt"]
+        );
+        // Google AI Studio key (AQ. format, 53 chars: two capitals, dot, mixed-case/digit body)
+        assert_eq!(
+            scan(
+                &c,
+                &json!({"messages": [{"role": "user", "content": concat!("AQ.", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGhIjKlMn")}]})
+            ),
+            vec!["api_key"]
+        );
+        // Classic Google AIza key (AIza + 35 chars)
+        assert_eq!(
+            scan(
+                &c,
+                &json!({"messages": [{"role": "user", "content": concat!("AIza", "AbCdEfGhIjKlMnOpQrStUvWxYz012345678")}]})
+            ),
+            vec!["api_key"]
+        );
+        // Generic JSON "key": "<random>" catches unknown vendors
+        assert_eq!(
+            scan(
+                &c,
+                &json!({"messages": [{"role": "user", "content": concat!("{\"type\": \"api_key\", \"key\": \"", "aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789-_AbCd", "\"}")}]})
+            ),
+            vec!["secret_assignment"]
         );
         // Prefixed env var assignment + JSON key assignment
         assert_eq!(
